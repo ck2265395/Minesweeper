@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f4f6fa" />
+    <title>扫雷世界 · 教学棋盘</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="hero">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <span></span><span></span><span></span>
+            <span></span><span class="brand-mark-core"></span><span></span>
+            <span></span><span></span><span></span>
+          </div>
+          <div class="brand-copy">
+            <p class="eyebrow">MINESWEEPER WORLD</p>
+            <h1>扫雷世界</h1>
+            <p class="subtitle">单人教学棋盘 · 首击与周围 3×3 安全</p>
+          </div>
+        </div>
+        <div class="status-pill" id="status-pill" data-state="ready">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-text">准备开始</span>
+        </div>
+      </header>
+
+      <section class="stats" aria-label="棋盘数据">
+        <article class="stat">
+          <span class="stat-label">剩余雷数</span>
+          <strong class="stat-value" id="mine-count">12</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">用时</span>
+          <strong class="stat-value tabular" id="timer">00:00</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">进度</span>
+          <strong class="stat-value tabular" id="progress">0 / 88</strong>
+        </article>
+        <article class="stat">
+          <span class="stat-label">最佳用时</span>
+          <strong class="stat-value tabular muted" id="best-time">—</strong>
+        </article>
+      </section>
+
+      <main class="board-card">
+        <div class="board-head">
+          <div class="board-heading">
+            <h2>教学棋盘</h2>
+            <p>左键揭开 · 右键插旗 · 拖动平移</p>
+          </div>
+          <div class="board-tools">
+            <label class="seed-field" for="seed-input">
+              <span>区域种子</span>
+              <input
+                id="seed-input"
+                type="text"
+                inputmode="numeric"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="输入种子"
+              />
+            </label>
+            <button class="button ghost" type="button" id="apply-seed">使用种子</button>
+            <button class="button primary" type="button" id="new-game">新一局</button>
+          </div>
+        </div>
+
+        <div class="view-toolbar">
+          <div class="view-tools">
+            <div class="zoom-control" role="group" aria-label="缩放">
+              <button type="button" class="tool-button" id="zoom-out" aria-label="缩小">−</button>
+              <button type="button" class="zoom-value" id="zoom-reset" title="重置视图">100%</button>
+              <button type="button" class="tool-button" id="zoom-in" aria-label="放大">+</button>
+            </div>
+            <button type="button" class="tool-button toggle" id="flag-mode" aria-pressed="false">
+              <i class="flag-dot" aria-hidden="true"></i>
+              插旗模式
+            </button>
+            <label class="wheel-setting" for="wheel-mode">
+              <span>滚轮</span>
+              <select id="wheel-mode">
+                <option value="zoom">缩放</option>
+                <option value="pan">平移</option>
+              </select>
+            </label>
+          </div>
+          <p class="view-hint">拖动平移 · Ctrl / ⌘ + 滚轮缩放 · 双击数字格连开</p>
+        </div>
+
+        <div class="canvas-wrap">
+          <div class="canvas-stage">
+            <canvas id="board" role="img" aria-label="扫雷棋盘"></canvas>
+          </div>
+        </div>
+
+        <div class="legend">
+          <span class="legend-item"><i class="swatch safe"></i>首击 3×3 安全区</span>
+          <span class="legend-item"><i class="swatch blank"></i>空白自动展开</span>
+          <span class="legend-item"><i class="swatch flag"></i>插旗格不可揭开</span>
+        </div>
+      </main>
+
+      <footer class="footer">
+        <span>规则与渲染分离</span>
+        <span class="footer-divider" aria-hidden="true"></span>
+        <span>迭代队列展开</span>
+        <span class="footer-divider" aria-hidden="true"></span>
+        <span>种子与坐标共同决定雷位</span>
+      </footer>
+    </div>
+
+    <script type="module" src="./js/main.js"></script>
+  </body>
+</html>

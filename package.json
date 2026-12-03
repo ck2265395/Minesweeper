@@ -1,0 +1,14 @@
+{
+  "name": "minesweeper-world",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Teaching Minesweeper board built with vanilla JavaScript, Canvas, and Node.js.",
+  "scripts": {
+    "start": "node server/server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
