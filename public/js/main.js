@@ -12,6 +12,9 @@ import { loadWheelMode, saveWheelMode } from './storage.js'
 const DRAG_THRESHOLD_PX = 6
 const DOUBLE_TAP_MS = 320
 const BASE_CELL_SIZE = 48
+// Large regions would otherwise be framed at ~2px per cell, where the grid is
+// invisible. Zoom in a little on entry; the whole shape stays reachable by zooming out.
+const MIN_FIT_CELL_PX = 6
 const HINT_TEXT = Object.freeze({
   [VIEW.GLOBE]: '拖动旋转 · 滚轮缩放 · 点击国家进入',
   [VIEW.COUNTRY]: '点击高亮省份进入雷区',
@@ -55,7 +58,11 @@ const wheelModeSelect = document.querySelector('#wheel-mode')
 
 const camera = createCamera()
 const renderer = createRenderer(boardCanvas, camera)
-const globe = createGlobe(mapCanvas)
+const globe = createGlobe(mapCanvas, {
+  onFlagLoad: () => {
+    if (store && store.getView().name === VIEW.GLOBE) renderMap()
+  },
+})
 const country = createCountryView(mapCanvas)
 
 let store = null
@@ -259,7 +266,17 @@ function renderSidebar() {
     button.type = 'button'
     button.className = 'country-button'
     button.dataset.iso = item.isoA2
-    button.append(span('country-flag', item.emoji || '🏳️'), span('country-name', item.zhName))
+    if (/^[A-Za-z]{2}$/.test(item.isoA2 || '')) {
+      const flag = document.createElement('img')
+      flag.className = 'country-flag'
+      flag.src = `data/flags/${item.isoA2.toLowerCase()}.png`
+      flag.alt = ''
+      flag.decoding = 'async'
+      button.append(flag)
+    } else {
+      button.append(span('country-flag', item.emoji || '🏳️'))
+    }
+    button.append(span('country-name', item.zhName))
 
     if (summary) {
       const badgeText = `${summary.done}/${summary.playable}`
@@ -313,7 +330,7 @@ function renderBoard() {
   renderer.render(snapshot, {
     hover: hoverCell,
     flagMode,
-    outline: store.getOutlineCells(),
+    outlines: store.getOutlineCells(),
   })
   const state = camera.getState()
   zoomResetButton.textContent = `${Math.round(state.zoomPercent)}%`
@@ -334,10 +351,11 @@ function focusBoardOnRegion() {
   const padding = Math.min(48, width * 0.08)
   const cols = bounds.maxCol - bounds.minCol + 1
   const rows = bounds.maxRow - bounds.minRow + 1
-  const scale = Math.min(
+  const fitScale = Math.min(
     (width - padding * 2) / (cols * BASE_CELL_SIZE),
     (height - padding * 2) / (rows * BASE_CELL_SIZE),
   )
+  const scale = Math.max(fitScale, MIN_FIT_CELL_PX / BASE_CELL_SIZE)
   const centerCol = (bounds.minCol + bounds.maxCol + 1) / 2
   const centerRow = (bounds.minRow + bounds.maxRow + 1) / 2
   camera.setView({

@@ -2,13 +2,13 @@
 
 const PALETTE = Object.freeze({
   viewport: '#eef2f8',
-  water: '#dbe7f5',
+  water: '#c9dbee',
   landEdge: 'rgba(64, 98, 145, 0.55)',
   board: '#cfd9e8',
   boardBorder: '#b8c5d8',
-  hidden: '#e4ebf6',
-  hiddenSheen: '#f3f7fd',
-  revealed: '#f9fbfd',
+  hidden: '#eef5fd',
+  hiddenSheen: '#fbfdff',
+  revealed: '#ffffff',
   revealedBorder: '#e5ebf3',
   exploded: '#fee2e2',
   mine: '#1f2937',
@@ -186,6 +186,7 @@ export function createRenderer(canvas, camera) {
         const isMine = Boolean(snapshot.mines && snapshot.mines[index])
         const isExploded = index === snapshot.explodedIndex
         const isHovered = Boolean(hover && hover.row === row && hover.col === col)
+        const isTiny = cellSize < 4
 
         if (isRevealed) {
           roundedRect(context, left, top, box, box, radius * 0.55)
@@ -204,13 +205,23 @@ export function createRenderer(canvas, camera) {
           continue
         }
 
-        roundedRect(context, left, top, box, box, radius)
-        context.fillStyle = PALETTE.hidden
-        context.fill()
+        if (isTiny) {
+          context.fillStyle = PALETTE.hidden
+          context.fillRect(
+            offset.x + col * cellSize,
+            offset.y + row * cellSize,
+            cellSize + 0.75,
+            cellSize + 0.75,
+          )
+        } else {
+          roundedRect(context, left, top, box, box, radius)
+          context.fillStyle = PALETTE.hidden
+          context.fill()
 
-        roundedRect(context, left + 1, top + 1, box - 2, Math.max(2, box * 0.42), radius)
-        context.fillStyle = PALETTE.hiddenSheen
-        context.fill()
+          roundedRect(context, left + 1, top + 1, box - 2, Math.max(2, box * 0.42), radius)
+          context.fillStyle = PALETTE.hiddenSheen
+          context.fill()
+        }
 
         if (isFlagged) {
           drawFlag(context, left, top, box)
@@ -236,18 +247,21 @@ export function createRenderer(canvas, camera) {
       }
     }
 
-    if (hasMask && Array.isArray(options.outline) && options.outline.length > 1) {
-      context.beginPath()
-      options.outline.forEach(([x, y], index) => {
-        const pointX = offset.x + x * cellSize
-        const pointY = offset.y + y * cellSize
-        if (index === 0) context.moveTo(pointX, pointY)
-        else context.lineTo(pointX, pointY)
-      })
-      context.closePath()
+    if (hasMask && Array.isArray(options.outlines)) {
       context.strokeStyle = PALETTE.landEdge
-      context.lineWidth = Math.max(1, cellSize * 0.08)
-      context.stroke()
+      context.lineWidth = Math.max(1.4, cellSize * 0.08)
+      for (const ring of options.outlines) {
+        if (!Array.isArray(ring) || ring.length < 3) continue
+        context.beginPath()
+        ring.forEach(([x, y], index) => {
+          const pointX = offset.x + x * cellSize
+          const pointY = offset.y + y * cellSize
+          if (index === 0) context.moveTo(pointX, pointY)
+          else context.lineTo(pointX, pointY)
+        })
+        context.closePath()
+        context.stroke()
+      }
     }
 
     if (!hasMask) {

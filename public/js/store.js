@@ -37,7 +37,13 @@ const LOCAL_CODE_TO_ID = Object.freeze(
 
 const MINE_RATIO = 0.16
 const MIN_MINES = 8
-const MAX_MINES = 900
+
+// Keep the density constant across regions. A fixed cap made large regions
+// so sparse that a single click flooded across most of the province.
+function mineCountFor(landCells) {
+  const target = Math.round(landCells * MINE_RATIO)
+  return Math.min(Math.max(MIN_MINES, target), Math.max(MIN_MINES, landCells - 9))
+}
 
 function mercator(lat) {
   const clamped = Math.min(85, Math.max(-85, lat))
@@ -138,6 +144,9 @@ export function createStore({ world, regions }) {
     const entry = progress[key]
     if (entry && entry.game) {
       try {
+        if (entry.game.mineCount !== mineCountFor(local.landCells)) {
+          throw new Error('stale mine layout')
+        }
         const restored = importGame(entry.game, Date.now(), { mask: local.mask })
         cache.set(key, restored)
         return restored
@@ -146,11 +155,7 @@ export function createStore({ world, regions }) {
         delete progress[key]
       }
     }
-    const landCells = local.landCells
-    const mineCount = Math.min(
-      Math.max(MIN_MINES, Math.round(landCells * MINE_RATIO)),
-      Math.max(MIN_MINES, Math.min(MAX_MINES, landCells - 9)),
-    )
+    const mineCount = mineCountFor(local.landCells)
     const created = createGame({
       rows: grid.rows,
       cols: grid.cols,
@@ -227,12 +232,22 @@ export function createStore({ world, regions }) {
     const local = localById.get(view.regionId)
     if (!local || !local.outline) return null
     const geometry = local.outline.geometry || local.outline
-    const rings = geometry.type === 'Polygon' ? geometry.coordinates : []
-    if (rings.length === 0) return null
-    return rings[0].map(([lng, lat]) => [
-      (lng - grid.originLng) / cellLng,
-      (originMerc - mercator(lat)) / grid.cellSizeMercator,
-    ])
+    const polygons =
+      geometry.type === 'Polygon'
+        ? [geometry.coordinates]
+        : geometry.type === 'MultiPolygon'
+          ? geometry.coordinates
+          : []
+    if (polygons.length === 0) return null
+    return polygons
+      .map((rings) => rings[0])
+      .filter((ring) => ring && ring.length > 2)
+      .map((ring) =>
+        ring.map(([lng, lat]) => [
+          (lng - grid.originLng) / cellLng,
+          (originMerc - mercator(lat)) / grid.cellSizeMercator,
+        ]),
+      )
   }
 
   function maskBounds() {
@@ -302,10 +317,7 @@ export function createStore({ world, regions }) {
       if (view.name !== VIEW.REGION) return false
       const local = localById.get(view.regionId)
       if (!local) return false
-      const mineCount = Math.min(
-        Math.max(MIN_MINES, Math.round(local.landCells * MINE_RATIO)),
-        Math.max(MIN_MINES, Math.min(MAX_MINES, local.landCells - 9)),
-      )
+      const mineCount = mineCountFor(local.landCells)
       game = createGame({
         rows: grid.rows,
         cols: grid.cols,

@@ -192,8 +192,20 @@ button {
 }
 
 .country-flag {
+  flex: none;
+  width: 20px;
+  height: 14px;
+  border-radius: 2px;
+  object-fit: cover;
+  box-shadow: 0 0 0 1px rgba(16, 24, 40, 0.08);
+}
+
+span.country-flag {
+  width: auto;
+  height: auto;
   font-size: 16px;
   line-height: 1;
+  box-shadow: none;
 }
 
 .country-name {

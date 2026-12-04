@@ -8,6 +8,7 @@ const MAX_ZOOM = 2.2
 const PIN_RADIUS = 18
 const INITIAL_LONGITUDE = 104
 const INITIAL_LATITUDE = 32
+const FLAG_DIR = 'data/flags/'
 
 const PALETTE = Object.freeze({
   space: '#f2f6fc',
@@ -60,8 +61,11 @@ function interpolateHorizon(start, end) {
   return { x: x / length, y: y / length, z: HORIZON }
 }
 
-export function createGlobe(canvas) {
+export function createGlobe(canvas, options = {}) {
   const context = canvas.getContext('2d')
+  const onFlagLoad = typeof options.onFlagLoad === 'function' ? options.onFlagLoad : null
+  const flagCache = new Map()
+  let flagTimer = 0
   let countries = []
   let outlines = {}
   let lambda = -INITIAL_LONGITUDE * DEG
@@ -215,6 +219,64 @@ export function createGlobe(canvas) {
     }
   }
 
+  function flagFor(isoA2) {
+    const code = String(isoA2 || '').toLowerCase()
+    if (!/^[a-z]{2}$/.test(code)) return null
+    const cached = flagCache.get(code)
+    if (cached) return cached.status === 'ready' ? cached.image : null
+    const record = { status: 'loading', image: null }
+    flagCache.set(code, record)
+    const image = new Image()
+    image.decoding = 'async'
+    image.onload = () => {
+      record.status = 'ready'
+      record.image = image
+      if (!onFlagLoad) return
+      clearTimeout(flagTimer)
+      flagTimer = setTimeout(onFlagLoad, 120)
+    }
+    image.onerror = () => {
+      record.status = 'failed'
+    }
+    image.src = `${FLAG_DIR}${code}.png`
+    return null
+  }
+
+  function drawFlag(country, x, y, depth) {
+    const image = flagFor(country.isoA2)
+    const width = Math.round(20 + depth * 8)
+    const height = Math.round(width * 0.67)
+    const left = x - width / 2
+    const top = y - height - 8
+    const path = () => {
+      context.beginPath()
+      if (context.roundRect) context.roundRect(left, top, width, height, 3)
+      else context.rect(left, top, width, height)
+    }
+    if (image) {
+      context.save()
+      path()
+      context.clip()
+      context.drawImage(image, left, top, width, height)
+      context.restore()
+    } else {
+      path()
+      context.fillStyle = 'rgba(255, 255, 255, 0.95)'
+      context.fill()
+      if (country.isoA2) {
+        context.font = '600 8px "PingFang SC", "Microsoft YaHei", sans-serif'
+        context.textAlign = 'center'
+        context.textBaseline = 'middle'
+        context.fillStyle = PALETTE.pinLabel
+        context.fillText(country.isoA2, x, top + height / 2)
+      }
+    }
+    path()
+    context.strokeStyle = 'rgba(255, 255, 255, 0.95)'
+    context.lineWidth = 1.5
+    context.stroke()
+  }
+
   function drawPins(state) {
     pins = []
     const hoverIso = state.hoverIso ?? null
@@ -246,13 +308,7 @@ export function createGlobe(canvas) {
             : PALETTE.pin
       context.fill()
 
-      const showEmoji = depth > 0.5 || highlighted
-      if (showEmoji && country.emoji) {
-        context.font = `${Math.round(11 + depth * 9)}px "Segoe UI Emoji", "Apple Color Emoji", sans-serif`
-        context.textAlign = 'center'
-        context.textBaseline = 'middle'
-        context.fillText(country.emoji, x, y - radius - 9)
-      }
+      if (depth > 0.5 || highlighted) drawFlag(country, x, y, depth)
 
       if (country.isoA2 === hoverIso || country.isoA2 === selectedIso) {
         context.font = '600 12px "PingFang SC", "Microsoft YaHei", sans-serif'

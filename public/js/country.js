@@ -48,8 +48,9 @@ export function createCountryView(canvas) {
     for (const rings of Object.values(provinces)) {
       for (const ring of rings) {
         for (const [lng, lat] of ring) {
-          if (lng < minLng) minLng = lng
-          if (lng > maxLng) maxLng = lng
+          const x = lng * DEG
+          if (x < minLng) minLng = x
+          if (x > maxLng) maxLng = x
           const y = mercator(lat)
           if (y < minMerc) minMerc = y
           if (y > maxMerc) maxMerc = y
@@ -74,7 +75,7 @@ export function createCountryView(canvas) {
 
   function project(lng, lat) {
     return {
-      x: metric.cx + (lng - metric.centerLng) * metric.scale,
+      x: metric.cx + (lng * DEG - metric.centerLng) * metric.scale,
       y: metric.cy - (mercator(lat) - metric.centerMerc) * metric.scale,
     }
   }
@@ -164,11 +165,7 @@ export function createCountryView(canvas) {
     }
 
     for (const region of regions) {
-      const highlighted =
-        region.playable ||
-        region.isoCode === state.hoverCode ||
-        region.isoCode === state.selectedCode
-      if (highlighted && region.center) drawLabel(region, true)
+      if (region.isoCode === state.hoverCode && region.center) drawLabel(region, true)
     }
   }
 
