@@ -5,6 +5,8 @@ import { exportGame, importGame } from './state.js'
 const SAVE_KEY = 'minesweeper-world:save:v1'
 const BEST_KEY = 'minesweeper-world:best:v1'
 const WHEEL_MODE_KEY = 'minesweeper-world:wheel-mode:v1'
+const PROGRESS_KEY = 'minesweeper-world:progress:v1'
+const VIEW_KEY = 'minesweeper-world:view:v1'
 
 function getStorage() {
   try {
@@ -92,4 +94,65 @@ export function saveBestTime(elapsedMs) {
     }
   }
   return best
+}
+
+export function loadProgress() {
+  const storage = getStorage()
+  if (!storage) return {}
+  try {
+    const raw = storage.getItem(PROGRESS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch (error) {
+    return {}
+  }
+}
+
+export function saveProgressEntry(key, entry) {
+  const storage = getStorage()
+  if (!storage || !key) return false
+  try {
+    const progress = loadProgress()
+    progress[key] = entry
+    storage.setItem(PROGRESS_KEY, JSON.stringify(progress))
+    return true
+  } catch (error) {
+    return false
+  }
+}
+
+export function clearProgressEntry(key) {
+  const storage = getStorage()
+  if (!storage || !key) return
+  try {
+    const progress = loadProgress()
+    delete progress[key]
+    storage.setItem(PROGRESS_KEY, JSON.stringify(progress))
+  } catch (error) {
+    // Ignore storage write failures.
+  }
+}
+
+export function loadViewState() {
+  const storage = getStorage()
+  if (!storage) return null
+  try {
+    const raw = storage.getItem(VIEW_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch (error) {
+    return null
+  }
+}
+
+export function saveViewState(state) {
+  const storage = getStorage()
+  if (!storage) return
+  try {
+    storage.setItem(VIEW_KEY, JSON.stringify(state))
+  } catch (error) {
+    // Ignore storage write failures.
+  }
 }

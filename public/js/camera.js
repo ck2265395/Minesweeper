@@ -5,6 +5,7 @@ export const CAMERA_DEFAULTS = Object.freeze({
   minZoom: 0.6,
   maxZoom: 4,
   padding: 18,
+  maxCellSize: 220,
 })
 
 function clamp(value, min, max) {
@@ -16,6 +17,7 @@ export function createCamera(options = {}) {
   const minZoom = options.minZoom ?? CAMERA_DEFAULTS.minZoom
   const maxZoom = options.maxZoom ?? CAMERA_DEFAULTS.maxZoom
   const padding = options.padding ?? CAMERA_DEFAULTS.padding
+  const maxCellSize = options.maxCellSize ?? CAMERA_DEFAULTS.maxCellSize
 
   let rows = 0
   let cols = 0
@@ -47,7 +49,9 @@ export function createCamera(options = {}) {
   }
 
   function clampScale(nextScale) {
-    return clamp(nextScale, fitScale * minZoom, fitScale * maxZoom)
+    const absoluteMax = maxCellSize / baseCellSize
+    const upper = Math.max(fitScale * maxZoom, absoluteMax)
+    return clamp(nextScale, fitScale * minZoom, upper)
   }
 
   function clampOffsets() {

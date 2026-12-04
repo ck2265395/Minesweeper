@@ -22,6 +22,14 @@ export const GAME_STATUS = Object.freeze({
 
 const SNAPSHOT_VERSION = 1
 
+function countLand(mask) {
+  let count = 0
+  for (let index = 0; index < mask.length; index += 1) {
+    if (mask[index] === 1) count += 1
+  }
+  return count
+}
+
 function normalizeSeedValue(seed) {
   const text = String(seed ?? '').trim()
   return text || '1'
@@ -42,17 +50,21 @@ function createResult(overrides = {}) {
 export function createGame(options = {}) {
   const rows = options.rows ?? DEFAULT_BOARD.rows
   const cols = options.cols ?? DEFAULT_BOARD.cols
+  const mask = options.mask ?? null
+  const landCells = mask ? countLand(mask) : rows * cols
   const mineCount = options.mineCount ?? DEFAULT_BOARD.mineCount
   if (!Number.isInteger(rows) || !Number.isInteger(cols) || rows < 2 || cols < 2) {
     throw new RangeError('rows and cols must be integers greater than one')
   }
-  if (!Number.isInteger(mineCount) || mineCount < 0 || mineCount >= rows * cols) {
+  if (!Number.isInteger(mineCount) || mineCount < 0 || mineCount >= landCells) {
     throw new RangeError('mineCount must fit inside the board')
   }
 
   return {
     rows,
     cols,
+    mask,
+    landCells,
     mineCount,
     seed: normalizeSeedValue(options.seed ?? Date.now()),
     status: GAME_STATUS.READY,
@@ -82,6 +94,7 @@ function resolveMines(game, row, col) {
     mineCount: game.mineCount,
     seed: game.seed,
     safeZone,
+    mask: game.mask,
   })
   game.mines = layout.mines
   game.adjacent = layout.adjacent
@@ -109,6 +122,9 @@ export function reveal(game, row, col) {
   }
 
   const index = indexOf(game.cols, row, col)
+  if (game.mask && game.mask[index] !== 1) {
+    return createResult({ reason: REVEAL_REASON.OCEAN, status: game.status })
+  }
   if (game.flagged[index]) {
     return createResult({ reason: REVEAL_REASON.FLAGGED, status: game.status })
   }
@@ -129,6 +145,7 @@ export function reveal(game, row, col) {
     flagged: game.flagged,
     row,
     col,
+    mask: game.mask,
   })
 
   if (outcome.hitMine) {
@@ -157,6 +174,7 @@ export function reveal(game, row, col) {
     cols: game.cols,
     mines: game.mines,
     revealed: game.revealed,
+    mask: game.mask,
   })
   if (solved) {
     game.status = GAME_STATUS.WON
@@ -183,6 +201,9 @@ export function chord(game, row, col) {
   }
 
   const index = indexOf(game.cols, row, col)
+  if (game.mask && game.mask[index] !== 1) {
+    return createResult({ reason: CHORD_REASON.OCEAN, status: game.status })
+  }
   if (game.flagged[index]) {
     return createResult({ reason: REVEAL_REASON.FLAGGED, status: game.status })
   }
@@ -199,6 +220,7 @@ export function chord(game, row, col) {
     flagged: game.flagged,
     row,
     col,
+    mask: game.mask,
   })
   if (!outcome.ok) {
     return createResult({ reason: outcome.reason, status: game.status })
@@ -231,6 +253,7 @@ export function chord(game, row, col) {
     cols: game.cols,
     mines: game.mines,
     revealed: game.revealed,
+    mask: game.mask,
   })
   if (solved) {
     game.status = GAME_STATUS.WON
@@ -251,6 +274,9 @@ export function toggleFlag(game, row, col) {
     return { ok: false, reason: REVEAL_REASON.OUT_OF_BOUNDS, flagged: false, flagsUsed: game.flagsUsed }
   }
   const index = indexOf(game.cols, row, col)
+  if (game.mask && game.mask[index] !== 1) {
+    return { ok: false, reason: REVEAL_REASON.OCEAN, flagged: false, flagsUsed: game.flagsUsed }
+  }
   if (isFinished(game)) {
     return {
       ok: false,
@@ -277,6 +303,8 @@ export function getSnapshot(game, now = Date.now()) {
   return {
     rows: game.rows,
     cols: game.cols,
+    mask: game.mask,
+    landCells: game.landCells,
     mineCount: game.mineCount,
     seed: game.seed,
     status: game.status,
@@ -325,7 +353,7 @@ export function exportGame(game, now = Date.now()) {
   }
 }
 
-export function importGame(payload, now = Date.now()) {
+export function importGame(payload, now = Date.now(), options = {}) {
   if (!payload || typeof payload !== 'object' || payload.version !== SNAPSHOT_VERSION) {
     throw new Error('unsupported save format')
   }
@@ -335,11 +363,13 @@ export function importGame(payload, now = Date.now()) {
     throw new Error('unknown game status')
   }
 
+  const mask = options.mask ?? null
   const game = createGame({
     rows: payload.rows,
     cols: payload.cols,
     mineCount: payload.mineCount,
     seed: payload.seed,
+    mask,
   })
   const total = game.rows * game.cols
 
@@ -391,6 +421,7 @@ export function importGame(payload, now = Date.now()) {
     mineCount: game.mineCount,
     seed: game.seed,
     safeZone,
+    mask: game.mask,
   })
   game.mines = layout.mines
   game.adjacent = layout.adjacent

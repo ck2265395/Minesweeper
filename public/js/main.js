@@ -1,43 +1,49 @@
-// Entry point: wires state, rules, camera, renderer, input, and storage together.
+// Entry point: globe overview -> country map -> region board, one shared store.
 
-import { DEFAULT_BOARD } from './rules.js'
-import {
-  GAME_STATUS,
-  chord,
-  createGame,
-  getSnapshot,
-  reveal,
-  toggleFlag,
-} from './state.js'
-import { createCamera } from './camera.js'
-import { createRenderer } from './renderer.js'
 import { attachInput } from './input.js'
-import {
-  clearGame,
-  loadBestTime,
-  loadGame,
-  loadWheelMode,
-  saveBestTime,
-  saveGame,
-  saveWheelMode,
-} from './storage.js'
+import { createCamera } from './camera.js'
+import { createCountryView } from './country.js'
+import { createGlobe } from './globe.js'
+import { createRenderer } from './renderer.js'
+import { GAME_STATUS } from './state.js'
+import { createStore, VIEW } from './store.js'
+import { loadWheelMode, saveWheelMode } from './storage.js'
 
+const DRAG_THRESHOLD_PX = 6
 const DOUBLE_TAP_MS = 320
+const BASE_CELL_SIZE = 48
+const HINT_TEXT = Object.freeze({
+  [VIEW.GLOBE]: '拖动旋转 · 滚轮缩放 · 点击国家进入',
+  [VIEW.COUNTRY]: '点击高亮省份进入雷区',
+})
 
 const STATUS_TEXT = Object.freeze({
   [GAME_STATUS.READY]: '准备开始',
   [GAME_STATUS.PLAYING]: '进行中',
-  [GAME_STATUS.WON]: '完成',
+  [GAME_STATUS.WON]: '已完成',
   [GAME_STATUS.LOST]: '触雷',
 })
 
-const canvas = document.querySelector('#board')
-const mineCountElement = document.querySelector('#mine-count')
-const timerElement = document.querySelector('#timer')
-const progressElement = document.querySelector('#progress')
-const bestElement = document.querySelector('#best-time')
-const statusPill = document.querySelector('#status-pill')
-const statusText = document.querySelector('#status-text')
+const REGION_STATUS_TEXT = Object.freeze({
+  idle: '未开始',
+  [GAME_STATUS.READY]: '未开始',
+  [GAME_STATUS.PLAYING]: '进行中',
+  [GAME_STATUS.WON]: '已完成',
+  [GAME_STATUS.LOST]: '触雷',
+})
+
+const mapCanvas = document.querySelector('#map-canvas')
+const boardCanvas = document.querySelector('#board-canvas')
+const viewport = document.querySelector('#viewport')
+const countryList = document.querySelector('#country-list')
+const searchInput = document.querySelector('#search-input')
+const filterBar = document.querySelector('#filter-bar')
+const breadcrumb = document.querySelector('#breadcrumb')
+const backButton = document.querySelector('#back-button')
+const hud = document.querySelector('#hud')
+const viewHint = document.querySelector('#view-hint')
+const toast = document.querySelector('#toast')
+const boardTools = document.querySelector('#board-tools')
 const seedInput = document.querySelector('#seed-input')
 const newGameButton = document.querySelector('#new-game')
 const applySeedButton = document.querySelector('#apply-seed')
@@ -48,18 +54,24 @@ const flagModeButton = document.querySelector('#flag-mode')
 const wheelModeSelect = document.querySelector('#wheel-mode')
 
 const camera = createCamera()
-const renderer = createRenderer(canvas, camera)
+const renderer = createRenderer(boardCanvas, camera)
+const globe = createGlobe(mapCanvas)
+const country = createCountryView(mapCanvas)
 
-let game = loadGame()
-let hoverCell = null
-let bestTime = loadBestTime()
-let flagMode = false
+let store = null
+let provinceData = null
 let wheelMode = loadWheelMode()
+let flagMode = false
+let hoverIso = null
+let hoverCode = null
+let hoverCell = null
 let lastTap = null
+let activeFilter = 'all'
+let mapDrag = null
+let toastTimer = 0
+const expanded = new Set()
 
-function createSeed() {
-  return String(Math.floor(Math.random() * 1_000_000_000))
-}
+/* ---------- helpers ---------- */
 
 function formatDuration(elapsedMs) {
   const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000))
@@ -68,65 +80,384 @@ function formatDuration(elapsedMs) {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
-function updateHud(snapshot) {
-  const safeCellCount = snapshot.rows * snapshot.cols - snapshot.mineCount
-  const revealedMine = snapshot.explodedIndex >= 0 ? 1 : 0
-  const revealedSafe = Math.min(snapshot.revealedCount - revealedMine, safeCellCount)
-
-  mineCountElement.textContent = String(Math.max(0, snapshot.minesRemaining))
-  timerElement.textContent = formatDuration(snapshot.elapsedMs)
-  progressElement.textContent = `${revealedSafe} / ${safeCellCount}`
-  bestElement.textContent = bestTime === null ? '—' : formatDuration(bestTime)
-  statusPill.dataset.state = snapshot.status
-  statusText.textContent = STATUS_TEXT[snapshot.status]
+function span(className, text) {
+  const element = document.createElement('span')
+  element.className = className
+  if (text !== undefined) element.textContent = text
+  return element
 }
 
-function updateZoomLabel() {
-  zoomResetButton.textContent = `${Math.round(camera.getZoomPercent())}%`
+function showToast(text, duration = 2200) {
+  toast.textContent = text
+  toast.classList.add('is-visible')
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => toast.classList.remove('is-visible'), duration)
 }
 
-function refresh() {
-  const snapshot = getSnapshot(game)
-  renderer.render(snapshot, { hover: hoverCell, flagMode })
-  updateHud(snapshot)
-  updateZoomLabel()
+function isMapView() {
+  return store.getView().name !== VIEW.REGION
 }
 
-function resetTransientState() {
-  hoverCell = null
-  lastTap = null
+/* ---------- chrome (breadcrumb / hud / hint) ---------- */
+
+function buildCrumb(label, current, onClick) {
+  const element = document.createElement('button')
+  element.type = 'button'
+  element.className = current ? 'crumb is-current' : 'crumb'
+  element.textContent = label
+  if (!current && onClick) element.addEventListener('click', onClick)
+  return element
+}
+
+function renderBreadcrumb() {
+  const view = store.getView()
+  const nodes = [buildCrumb('地球总览', view.name === VIEW.GLOBE, () => goGlobe())]
+  if (view.name !== VIEW.GLOBE) {
+    const info = store.getCountry()
+    nodes.push(span('crumb-sep', '›'))
+    nodes.push(
+      buildCrumb(
+        info ? info.zhName : view.isoA2,
+        view.name === VIEW.COUNTRY,
+        () => goCountry(view.isoA2),
+      ),
+    )
+  }
+  if (view.name === VIEW.REGION) {
+    const meta = store.getRegionMeta()
+    nodes.push(span('crumb-sep', '›'))
+    nodes.push(buildCrumb(meta ? meta.nameZh : view.regionId, true))
+  }
+  breadcrumb.replaceChildren(...nodes)
+  backButton.hidden = view.name === VIEW.GLOBE
+}
+
+function hudStat(label, value, tone) {
+  const wrapper = document.createElement('div')
+  wrapper.className = 'hud-stat'
+  wrapper.append(span('hud-label', label))
+  const valueElement = span('hud-value', value)
+  if (tone) valueElement.classList.add(tone)
+  wrapper.append(valueElement)
+  return wrapper
+}
+
+function renderHud() {
+  const view = store.getView()
+  const nodes = []
+
+  if (view.name === VIEW.GLOBE) {
+    let playableCountries = 0
+    let playableRegions = 0
+    let playingRegions = 0
+    let doneRegions = 0
+    for (const item of store.countries) {
+      if (!item.isPlayable) continue
+      playableCountries += 1
+      const summary = store.summary(item.isoA2)
+      playableRegions += summary.playable
+      playingRegions += summary.playing
+      doneRegions += summary.done
+    }
+    nodes.push(hudStat('可玩国家', String(playableCountries)))
+    nodes.push(hudStat('可玩区域', String(playableRegions)))
+    nodes.push(hudStat('进行中', String(playingRegions), playingRegions ? 'is-accent' : 'is-muted'))
+    nodes.push(hudStat('已完成', `${doneRegions}/${playableRegions}`))
+  } else if (view.name === VIEW.COUNTRY) {
+    const summary = store.summary(view.isoA2)
+    nodes.push(hudStat('可玩区域', String(summary.playable)))
+    nodes.push(hudStat('进行中', String(summary.playing), summary.playing ? 'is-accent' : 'is-muted'))
+    nodes.push(hudStat('已完成', `${summary.done}/${summary.playable}`))
+  } else {
+    const snapshot = store.getSnapshot()
+    const meta = store.getRegionMeta()
+    if (snapshot) {
+      const landCells = snapshot.landCells || snapshot.rows * snapshot.cols
+      const revealedMine = snapshot.explodedIndex >= 0 ? 1 : 0
+      const revealedSafe = Math.max(0, Math.min(snapshot.revealedCount - revealedMine, landCells))
+      nodes.push(hudStat('剩余雷数', String(Math.max(0, snapshot.minesRemaining))))
+      nodes.push(hudStat('用时', formatDuration(snapshot.elapsedMs)))
+      nodes.push(hudStat('进度', `${revealedSafe} / ${landCells}`))
+      nodes.push(
+        hudStat('最佳用时', meta && meta.bestMs ? formatDuration(meta.bestMs) : '—', 'is-muted'),
+      )
+      const pill = document.createElement('div')
+      pill.className = 'status-pill'
+      pill.dataset.state = snapshot.status
+      pill.append(span('status-dot'))
+      pill.append(span('', STATUS_TEXT[snapshot.status]))
+      nodes.push(pill)
+    }
+  }
+
+  hud.replaceChildren(...nodes)
+}
+
+/* ---------- sidebar ---------- */
+
+function matchesQuery(item, query) {
+  if (!query) return true
+  const name = String(item.zhName || '').toLowerCase()
+  const english = String(item.englishName || '').toLowerCase()
+  const iso = String(item.isoA2 || '').toLowerCase()
+  return name.includes(query) || english.includes(query) || iso.includes(query)
+}
+
+function matchesFilter(regions) {
+  if (activeFilter === 'playing') return regions.some((region) => region.status === GAME_STATUS.PLAYING)
+  if (activeFilter === 'done') return regions.some((region) => region.status === GAME_STATUS.WON)
+  return true
+}
+
+function buildRegionItem(isoA2, region) {
+  const item = document.createElement('button')
+  item.type = 'button'
+  item.className = 'region-item'
+  item.dataset.iso = isoA2
+  item.dataset.region = region.regionId
+  if (!region.playable) item.classList.add('is-locked')
+  item.append(span('region-name', region.nameZh))
+  const status = span('region-status', REGION_STATUS_TEXT[region.status] || '未开放')
+  if (region.status === GAME_STATUS.PLAYING) status.classList.add('is-playing')
+  if (region.status === GAME_STATUS.WON) status.classList.add('is-done')
+  item.append(status)
+  if (region.playable) item.append(span('region-pct', `${region.revealedPct}%`))
+  return item
+}
+
+function renderSidebar() {
+  const view = store.getView()
+  const query = searchInput.value.trim().toLowerCase()
+  const entries = store.countries
+    .map((item) => {
+      const regions = item.isPlayable ? store.regionsOf(item.isoA2) : []
+      const summary = item.isPlayable ? store.summary(item.isoA2) : null
+      return { item, regions, summary }
+    })
+    .filter(({ item, regions }) => matchesQuery(item, query) && matchesFilter(regions))
+    .sort((left, right) => {
+      const playableDelta = Number(right.item.isPlayable) - Number(left.item.isPlayable)
+      if (playableDelta !== 0) return playableDelta
+      return String(left.item.zhName).localeCompare(String(right.item.zhName), 'zh-CN')
+    })
+
+  if (entries.length === 0) {
+    const empty = document.createElement('p')
+    empty.className = 'list-empty'
+    empty.textContent = '没有匹配的国家'
+    countryList.replaceChildren(empty)
+    return
+  }
+
+  const fragment = document.createDocumentFragment()
+  for (const { item, regions, summary } of entries) {
+    const row = document.createElement('div')
+    row.className = 'country-row'
+    if (view.isoA2 === item.isoA2 && view.name !== VIEW.GLOBE) row.classList.add('is-current')
+
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'country-button'
+    button.dataset.iso = item.isoA2
+    button.append(span('country-flag', item.emoji || '🏳️'), span('country-name', item.zhName))
+
+    if (summary) {
+      const badgeText = `${summary.done}/${summary.playable}`
+      const badge = span('country-badge', badgeText)
+      if (summary.playing > 0) badge.classList.add('is-playing')
+      else if (summary.playable > 0 && summary.done === summary.playable) badge.classList.add('is-done')
+      button.append(badge)
+    }
+    row.append(button)
+
+    if (item.isPlayable) {
+      const chevron = document.createElement('button')
+      chevron.type = 'button'
+      chevron.className = 'row-chevron'
+      chevron.dataset.toggle = item.isoA2
+      const isOpen = expanded.has(item.isoA2) || view.isoA2 === item.isoA2
+      chevron.setAttribute('aria-expanded', String(isOpen))
+      chevron.textContent = isOpen ? '−' : '+'
+      row.append(chevron)
+    }
+
+    fragment.append(row)
+
+    const isOpen = item.isPlayable && (expanded.has(item.isoA2) || view.isoA2 === item.isoA2)
+    if (isOpen) {
+      const sublist = document.createElement('div')
+      sublist.className = 'region-list'
+      for (const region of regions.filter((entry) => entry.playable)) {
+        sublist.append(buildRegionItem(item.isoA2, region))
+      }
+      fragment.append(sublist)
+    }
+  }
+  countryList.replaceChildren(fragment)
+}
+
+/* ---------- navigation ---------- */
+
+function renderMap() {
+  const view = store.getView()
+  if (view.name === VIEW.GLOBE) {
+    globe.render({ hoverIso })
+  } else if (view.name === VIEW.COUNTRY) {
+    country.render({ hoverCode })
+  }
+}
+
+function renderBoard() {
+  const snapshot = store.getSnapshot()
+  if (!snapshot) return
+  renderer.render(snapshot, {
+    hover: hoverCell,
+    flagMode,
+    outline: store.getOutlineCells(),
+  })
+  const state = camera.getState()
+  zoomResetButton.textContent = `${Math.round(state.zoomPercent)}%`
+}
+
+function renderActiveView() {
+  if (store.getView().name === VIEW.REGION) renderBoard()
+  else renderMap()
+}
+
+// Frames the region's own land cells instead of the whole shared grid.
+function focusBoardOnRegion() {
+  const bounds = store.getMaskBounds()
+  if (!bounds) return
+  const state = camera.getState()
+  const { viewportWidth: width, viewportHeight: height } = state
+  if (!width || !height) return
+  const padding = Math.min(48, width * 0.08)
+  const cols = bounds.maxCol - bounds.minCol + 1
+  const rows = bounds.maxRow - bounds.minRow + 1
+  const scale = Math.min(
+    (width - padding * 2) / (cols * BASE_CELL_SIZE),
+    (height - padding * 2) / (rows * BASE_CELL_SIZE),
+  )
+  const centerCol = (bounds.minCol + bounds.maxCol + 1) / 2
+  const centerRow = (bounds.minRow + bounds.maxRow + 1) / 2
+  camera.setView({
+    scale,
+    offsetX: width / 2 - centerCol * BASE_CELL_SIZE * scale,
+    offsetY: height / 2 - centerRow * BASE_CELL_SIZE * scale,
+  })
+}
+
+function updateFlagButton() {
+  flagModeButton.setAttribute('aria-pressed', String(flagMode))
+  flagModeButton.classList.toggle('is-active', flagMode)
+  boardCanvas.classList.toggle('is-flag-mode', flagMode)
+}
+
+function syncView() {
+  const view = store.getView()
+  const isRegion = view.name === VIEW.REGION
+
+  mapCanvas.hidden = isRegion
+  boardCanvas.hidden = !isRegion
+  boardTools.hidden = !isRegion
+  viewHint.hidden = isRegion
+
+  if (view.name === VIEW.COUNTRY) {
+    country.setData({
+      provinces: provinceData.provinces,
+      regions: store.regionsOf(view.isoA2),
+    })
+  } else if (view.name === VIEW.GLOBE) {
+    viewHint.textContent = HINT_TEXT[VIEW.GLOBE]
+  }
+
+  if (isRegion) {
+    hoverCell = null
+    lastTap = null
+    flagMode = false
+    updateFlagButton()
+    camera.resetView()
+    const snapshot = store.getSnapshot()
+    if (snapshot) seedInput.value = snapshot.seed
+  } else {
+    hoverCode = null
+    if (view.name === VIEW.COUNTRY) viewHint.textContent = HINT_TEXT[VIEW.COUNTRY]
+  }
+
+  renderBreadcrumb()
+  renderHud()
+  renderSidebar()
+  renderActiveView()
+  if (isRegion) {
+    focusBoardOnRegion()
+    renderBoard()
+  }
+}
+
+function goGlobe() {
+  store.goGlobe()
+  hoverIso = null
+  hoverCode = null
+  syncView()
+}
+
+function goCountry(isoA2) {
+  const info = store.countries.find((item) => item.isoA2 === isoA2)
+  if (!info || !info.isPlayable || !store.goCountry(isoA2)) {
+    showToast('该国家暂未开放雷区')
+    return
+  }
+  hoverIso = null
+  hoverCode = null
+  syncView()
+}
+
+function goRegion(isoA2, regionId) {
+  if (!store.goRegion(isoA2, regionId)) {
+    showToast('该区域暂未开放')
+    return
+  }
+  syncView()
+}
+
+function goBack() {
+  if (store.getView().name === VIEW.GLOBE) return
+  store.goBack()
+  hoverCode = null
+  syncView()
+}
+
+/* ---------- board interaction ---------- */
+
+function afterBoardAction() {
+  renderBoard()
+  renderHud()
+  renderSidebar()
 }
 
 function handleReveal(cell) {
-  const result = reveal(game, cell.row, cell.col)
-  if (!result.ok) return
-  if (result.status === GAME_STATUS.WON) {
-    bestTime = saveBestTime(getSnapshot(game).elapsedMs)
-  }
-  saveGame(game)
-  refresh()
+  const result = store.reveal(cell.row, cell.col)
+  if (!result || !result.ok) return
+  afterBoardAction()
 }
 
 function handleChord(cell) {
-  const result = chord(game, cell.row, cell.col)
-  if (!result.ok) return
-  if (result.status === GAME_STATUS.WON) {
-    bestTime = saveBestTime(getSnapshot(game).elapsedMs)
-  }
-  saveGame(game)
-  refresh()
+  const result = store.chord(cell.row, cell.col)
+  if (!result || !result.ok) return
+  afterBoardAction()
 }
 
 function handleFlag(cell) {
-  const result = toggleFlag(game, cell.row, cell.col)
+  const result = store.flag(cell.row, cell.col)
   lastTap = null
-  if (!result.ok) return
-  saveGame(game)
-  refresh()
+  if (!result || !result.ok) return
+  afterBoardAction()
 }
 
 function handleTap(cell) {
-  const index = cell.row * game.cols + cell.col
+  const snapshot = store.getSnapshot()
+  if (!snapshot) return
+  const index = cell.row * snapshot.cols + cell.col
   const now = performance.now()
 
   if (
@@ -150,73 +481,234 @@ function handleTap(cell) {
   lastTap = {
     index,
     time: now,
-    wasRevealed: game.revealed[index] === 1,
+    wasRevealed: snapshot.revealed[index] === 1,
   }
   handleReveal(cell)
 }
 
-function changeZoom(factor) {
-  if (!camera.zoomBy(factor)) return
-  resetTransientState()
-  refresh()
-}
-
-function resetView() {
-  camera.resetView()
-  resetTransientState()
-  refresh()
-}
-
-function setFlagMode(enabled) {
-  flagMode = enabled
-  flagModeButton.setAttribute('aria-pressed', String(flagMode))
-  canvas.classList.toggle('is-flag-mode', flagMode)
-  lastTap = null
-  refresh()
-}
-
 function startNewGame(seed) {
-  game = createGame({ ...DEFAULT_BOARD, seed })
-  resetTransientState()
-  camera.resetView()
-  seedInput.value = game.seed
-  clearGame()
-  saveGame(game)
-  refresh()
+  if (!store.resetGame(seed)) return
+  hoverCell = null
+  lastTap = null
+  const snapshot = store.getSnapshot()
+  if (snapshot) seedInput.value = snapshot.seed
+  afterBoardAction()
+  focusBoardOnRegion()
+  renderBoard()
+  showToast('新的一局已生成')
 }
 
-attachInput(canvas, {
+attachInput(boardCanvas, {
   camera,
   getWheelMode: () => wheelMode,
   onTap: handleTap,
   onFlag: handleFlag,
   onHover: (cell) => {
     hoverCell = cell
-    renderer.render(getSnapshot(game), { hover: hoverCell, flagMode })
-    updateZoomLabel()
+    renderBoard()
   },
-  onGestureStart: resetTransientState,
-  onViewChange: refresh,
+  onGestureStart: () => {
+    hoverCell = null
+  },
+  onViewChange: renderBoard,
 })
 
-newGameButton.addEventListener('click', () => startNewGame(createSeed()))
+/* ---------- map interaction ---------- */
+
+function updateMapHover(event) {
+  if (!isMapView()) return
+  const view = store.getView()
+  if (view.name === VIEW.GLOBE) {
+    const target = globe.hitTest(event.clientX, event.clientY)
+    const iso = target ? target.isoA2 : null
+    if (iso === hoverIso) return
+    hoverIso = iso
+    mapCanvas.classList.toggle('is-pointing', Boolean(iso))
+    renderMap()
+    return
+  }
+  const target = country.hitTest(event.clientX, event.clientY)
+  const code = target && target.playable ? target.isoCode : null
+  if (code === hoverCode) return
+  hoverCode = code
+  mapCanvas.classList.toggle('is-pointing', Boolean(code))
+  renderMap()
+}
+
+function handleMapPointerDown(event) {
+  if (!isMapView()) return
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  try {
+    mapCanvas.setPointerCapture(event.pointerId)
+  } catch (error) {
+    // Synthetic pointers may not support capture.
+  }
+  mapDrag = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    lastX: event.clientX,
+    lastY: event.clientY,
+    moved: false,
+    view: store.getView().name,
+  }
+}
+
+function handleMapPointerMove(event) {
+  if (!isMapView()) return
+  if (!mapDrag || mapDrag.pointerId !== event.pointerId) {
+    updateMapHover(event)
+    return
+  }
+  const travelled = Math.hypot(event.clientX - mapDrag.startX, event.clientY - mapDrag.startY)
+  if (!mapDrag.moved && travelled > DRAG_THRESHOLD_PX) {
+    mapDrag.moved = true
+    mapCanvas.classList.add('is-dragging')
+    hoverIso = null
+  }
+  if (mapDrag.moved && mapDrag.view === VIEW.GLOBE) {
+    const deltaX = event.clientX - mapDrag.lastX
+    const deltaY = event.clientY - mapDrag.lastY
+    const sensitivity = globe.getSensitivity()
+    globe.rotate(-deltaX * sensitivity, deltaY * sensitivity)
+    renderMap()
+  }
+  mapDrag.lastX = event.clientX
+  mapDrag.lastY = event.clientY
+}
+
+function handleMapPointerUp(event) {
+  if (!mapDrag || mapDrag.pointerId !== event.pointerId) return
+  const gesture = mapDrag
+  mapDrag = null
+  mapCanvas.classList.remove('is-dragging')
+  try {
+    mapCanvas.releasePointerCapture(event.pointerId)
+  } catch (error) {
+    // Ignore release failures for synthetic pointers.
+  }
+  if (gesture.moved) return
+
+  if (gesture.view === VIEW.GLOBE) {
+    const target = globe.hitTest(event.clientX, event.clientY)
+    if (target) goCountry(target.isoA2)
+    return
+  }
+  const target = country.hitTest(event.clientX, event.clientY)
+  if (!target) return
+  if (!target.playable) {
+    showToast('该区域暂未开放')
+    return
+  }
+  goRegion(store.getView().isoA2, target.regionId)
+}
+
+function handleMapPointerLeave() {
+  if (mapDrag) return
+  if (hoverIso === null && hoverCode === null) return
+  hoverIso = null
+  hoverCode = null
+  mapCanvas.classList.remove('is-pointing')
+  renderMap()
+}
+
+mapCanvas.addEventListener('pointerdown', handleMapPointerDown)
+mapCanvas.addEventListener('pointermove', handleMapPointerMove)
+mapCanvas.addEventListener('pointerup', handleMapPointerUp)
+mapCanvas.addEventListener('pointercancel', () => {
+  mapDrag = null
+  mapCanvas.classList.remove('is-dragging')
+})
+mapCanvas.addEventListener('pointerleave', handleMapPointerLeave)
+mapCanvas.addEventListener('contextmenu', (event) => event.preventDefault())
+mapCanvas.addEventListener(
+  'wheel',
+  (event) => {
+    event.preventDefault()
+    if (store.getView().name !== VIEW.GLOBE) return
+    globe.zoomBy(Math.exp(-event.deltaY * 0.0015))
+    renderMap()
+  },
+  { passive: false },
+)
+
+/* ---------- sidebar + toolbar events ---------- */
+
+countryList.addEventListener('click', (event) => {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  const toggle = target.closest('[data-toggle]')
+  if (toggle) {
+    const iso = toggle.dataset.toggle
+    if (expanded.has(iso)) expanded.delete(iso)
+    else expanded.add(iso)
+    renderSidebar()
+    return
+  }
+  const regionButton = target.closest('[data-region]')
+  if (regionButton) {
+    goRegion(regionButton.dataset.iso, regionButton.dataset.region)
+    return
+  }
+  const countryButton = target.closest('[data-iso]')
+  if (countryButton) goCountry(countryButton.dataset.iso)
+})
+
+searchInput.addEventListener('input', renderSidebar)
+
+filterBar.addEventListener('click', (event) => {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  const button = target.closest('[data-filter]')
+  if (!button) return
+  activeFilter = button.dataset.filter
+  for (const item of filterBar.querySelectorAll('[data-filter]')) {
+    item.classList.toggle('is-active', item === button)
+  }
+  renderSidebar()
+})
+
+backButton.addEventListener('click', goBack)
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return
+  goBack()
+})
+
+newGameButton.addEventListener('click', () => {
+  startNewGame(seedInput.value.trim() || undefined)
+})
 
 applySeedButton.addEventListener('click', () => {
-  const seed = seedInput.value.trim() || createSeed()
-  startNewGame(seed)
+  startNewGame(seedInput.value.trim() || undefined)
 })
 
 seedInput.addEventListener('keydown', (event) => {
   if (event.key !== 'Enter') return
-  const seed = seedInput.value.trim() || createSeed()
-  startNewGame(seed)
+  startNewGame(seedInput.value.trim() || undefined)
 })
 
-zoomInButton.addEventListener('click', () => changeZoom(1.25))
-zoomOutButton.addEventListener('click', () => changeZoom(1 / 1.25))
-zoomResetButton.addEventListener('click', resetView)
+zoomInButton.addEventListener('click', () => {
+  camera.zoomBy(1.25)
+  renderBoard()
+})
 
-flagModeButton.addEventListener('click', () => setFlagMode(!flagMode))
+zoomOutButton.addEventListener('click', () => {
+  camera.zoomBy(1 / 1.25)
+  renderBoard()
+})
+
+zoomResetButton.addEventListener('click', () => {
+  focusBoardOnRegion()
+  renderBoard()
+})
+
+flagModeButton.addEventListener('click', () => {
+  flagMode = !flagMode
+  lastTap = null
+  updateFlagButton()
+  renderBoard()
+})
 
 wheelModeSelect.value = wheelMode
 wheelModeSelect.addEventListener('change', () => {
@@ -224,17 +716,46 @@ wheelModeSelect.addEventListener('change', () => {
   saveWheelMode(wheelMode)
 })
 
-if (game === null) {
-  game = createGame({ ...DEFAULT_BOARD, seed: createSeed() })
-  saveGame(game)
+/* ---------- boot ---------- */
+
+async function loadJSON(path) {
+  const response = await fetch(path, { cache: 'no-cache' })
+  if (!response.ok) throw new Error(`${path} -> ${response.status}`)
+  return response.json()
 }
-seedInput.value = game.seed
-refresh()
 
-const resizeObserver = new ResizeObserver(() => refresh())
-if (canvas.parentElement) resizeObserver.observe(canvas.parentElement)
+async function boot() {
+  const [world, outlineData, provinces, regionData] = await Promise.all([
+    loadJSON('./data/world.json'),
+    loadJSON('./data/world-outlines.json'),
+    loadJSON('./data/china-provinces.json'),
+    loadJSON('./data/regions.json'),
+  ])
 
-setInterval(() => {
-  if (game.status !== GAME_STATUS.PLAYING) return
-  updateHud(getSnapshot(game))
-}, 250)
+  provinceData = provinces
+  store = createStore({ world, regions: regionData })
+  globe.setData({ countries: store.countries, outlines: outlineData.outlines })
+
+  store.restoreLast()
+  syncView()
+
+  const resizeObserver = new ResizeObserver(() => {
+    renderActiveView()
+  })
+  resizeObserver.observe(viewport)
+
+  setInterval(() => {
+    const view = store.getView()
+    if (view.name !== VIEW.REGION) return
+    const snapshot = store.getSnapshot()
+    if (!snapshot || snapshot.status !== GAME_STATUS.PLAYING) return
+    renderHud()
+  }, 500)
+}
+
+boot().catch((error) => {
+  viewHint.hidden = false
+  viewHint.textContent = '数据加载失败，请通过本地服务器打开页面'
+  showToast('无法加载地图数据', 6000)
+  console.error(error)
+})

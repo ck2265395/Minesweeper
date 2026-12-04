@@ -2,6 +2,8 @@
 
 const PALETTE = Object.freeze({
   viewport: '#eef2f8',
+  water: '#dbe7f5',
+  landEdge: 'rgba(64, 98, 145, 0.55)',
   board: '#cfd9e8',
   boardBorder: '#b8c5d8',
   hidden: '#e4ebf6',
@@ -123,8 +125,10 @@ export function createRenderer(canvas, camera) {
 
   function ensureSize(snapshot) {
     const parent = canvas.parentElement
-    const width = parent ? parent.clientWidth : 0
-    const height = parent ? parent.clientHeight : 0
+    const parentWidth = parent ? parent.clientWidth : 0
+    const parentHeight = parent ? parent.clientHeight : 0
+    const width = parentWidth || canvas.clientWidth || Math.round(window.innerWidth * 0.7)
+    const height = parentHeight || canvas.clientHeight || Math.round(window.innerHeight * 0.7)
     if (!width || !height) return false
 
     camera.setBoard(snapshot.rows, snapshot.cols)
@@ -157,18 +161,22 @@ export function createRenderer(canvas, camera) {
     const hover = options.hover
     const flagMode = Boolean(options.flagMode)
     const isLost = snapshot.status === 'lost'
+    const hasMask = Boolean(snapshot.mask)
 
     context.clearRect(0, 0, width, height)
-    context.fillStyle = PALETTE.viewport
+    context.fillStyle = hasMask ? PALETTE.water : PALETTE.viewport
     context.fillRect(0, 0, width, height)
 
-    roundedRect(context, offset.x, offset.y, boardWidth, boardHeight, Math.max(6, radius))
-    context.fillStyle = PALETTE.board
-    context.fill()
+    if (!hasMask) {
+      roundedRect(context, offset.x, offset.y, boardWidth, boardHeight, Math.max(6, radius))
+      context.fillStyle = PALETTE.board
+      context.fill()
+    }
 
     for (let row = 0; row < snapshot.rows; row += 1) {
       for (let col = 0; col < snapshot.cols; col += 1) {
         const index = row * snapshot.cols + col
+        if (hasMask && snapshot.mask[index] !== 1) continue
         const left = offset.x + col * cellSize + inset
         const top = offset.y + row * cellSize + inset
         const centerX = left + box / 2
@@ -228,10 +236,26 @@ export function createRenderer(canvas, camera) {
       }
     }
 
-    roundedRect(context, offset.x, offset.y, boardWidth, boardHeight, Math.max(6, radius))
-    context.strokeStyle = PALETTE.boardBorder
-    context.lineWidth = 1
-    context.stroke()
+    if (hasMask && Array.isArray(options.outline) && options.outline.length > 1) {
+      context.beginPath()
+      options.outline.forEach(([x, y], index) => {
+        const pointX = offset.x + x * cellSize
+        const pointY = offset.y + y * cellSize
+        if (index === 0) context.moveTo(pointX, pointY)
+        else context.lineTo(pointX, pointY)
+      })
+      context.closePath()
+      context.strokeStyle = PALETTE.landEdge
+      context.lineWidth = Math.max(1, cellSize * 0.08)
+      context.stroke()
+    }
+
+    if (!hasMask) {
+      roundedRect(context, offset.x, offset.y, boardWidth, boardHeight, Math.max(6, radius))
+      context.strokeStyle = PALETTE.boardBorder
+      context.lineWidth = 1
+      context.stroke()
+    }
   }
 
   return { render }

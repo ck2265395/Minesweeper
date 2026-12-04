@@ -12,6 +12,7 @@ export const REVEAL_REASON = Object.freeze({
   FLAGGED: 'flagged',
   ALREADY_REVEALED: 'already-revealed',
   OUT_OF_BOUNDS: 'out-of-bounds',
+  OCEAN: 'ocean',
   FINISHED: 'finished',
 })
 
@@ -22,6 +23,7 @@ export const CHORD_REASON = Object.freeze({
   NOT_REVEALED: 'not-revealed',
   BLANK: 'blank',
   OUT_OF_BOUNDS: 'out-of-bounds',
+  OCEAN: 'ocean',
   FINISHED: 'finished',
 })
 
@@ -134,7 +136,8 @@ export function computeAdjacentCounts(rows, cols, mines) {
 }
 
 // Builds a deterministic mine layout. Cells covered by the safe zone never hold mines.
-export function buildMineLayout({ rows, cols, mineCount, seed, safeZone = [] }) {
+// When a mask is provided, only land cells (mask[index] === 1) can hold mines.
+export function buildMineLayout({ rows, cols, mineCount, seed, safeZone = [], mask = null }) {
   if (!Number.isInteger(rows) || !Number.isInteger(cols) || rows < 1 || cols < 1) {
     throw new RangeError('rows and cols must be positive integers')
   }
@@ -153,12 +156,22 @@ export function buildMineLayout({ rows, cols, mineCount, seed, safeZone = [] }) 
     throw new RangeError('mineCount exceeds the number of cells outside the safe zone')
   }
 
+  const isLand = (index) => mask === null || mask[index] === 1
+  let available = 0
+  for (let index = 0; index < total; index += 1) {
+    if (safeIndices.has(index) || !isLand(index)) continue
+    available += 1
+  }
+  if (mineCount > available) {
+    throw new RangeError('mineCount exceeds the number of land cells outside the safe zone')
+  }
+
   const mines = new Uint8Array(total)
   if (mineCount > 0) {
     const seedHash = hashSeed(seed)
     const candidates = []
     for (let index = 0; index < total; index += 1) {
-      if (safeIndices.has(index)) continue
+      if (safeIndices.has(index) || !isLand(index)) continue
       const row = Math.floor(index / cols)
       const col = index % cols
       candidates.push({ index, score: cellScore(seedHash, row, col) })
@@ -180,13 +193,26 @@ export function buildMineLayout({ rows, cols, mineCount, seed, safeZone = [] }) 
 
 // Reveals a cell and flood-fills blank regions with an iterative queue.
 // The input arrays are never mutated.
-export function computeReveal({ rows, cols, mines, adjacent, revealed, flagged, row, col }) {
+export function computeReveal({
+  rows,
+  cols,
+  mines,
+  adjacent,
+  revealed,
+  flagged,
+  row,
+  col,
+  mask = null,
+}) {
   const rejected = { ok: false, reason: '', cells: [], gained: 0, hitMine: false }
   if (!inBounds(rows, cols, row, col)) {
     return { ...rejected, reason: REVEAL_REASON.OUT_OF_BOUNDS }
   }
 
   const startIndex = indexOf(cols, row, col)
+  if (mask && mask[startIndex] !== 1) {
+    return { ...rejected, reason: REVEAL_REASON.OCEAN }
+  }
   if (flagged[startIndex]) {
     return { ...rejected, reason: REVEAL_REASON.FLAGGED }
   }
@@ -228,6 +254,7 @@ export function computeReveal({ rows, cols, mines, adjacent, revealed, flagged, 
       const nextCol = currentCol + colOffset
       if (!inBounds(rows, cols, nextRow, nextCol)) continue
       const nextIndex = indexOf(cols, nextRow, nextCol)
+      if (mask && mask[nextIndex] !== 1) continue
       if (
         queued[nextIndex] ||
         revealed[nextIndex] ||
@@ -253,13 +280,26 @@ export function computeReveal({ rows, cols, mines, adjacent, revealed, flagged, 
 
 // Opens all hidden neighbors of a revealed number cell, but only when the
 // number of flags around it matches its adjacent mine count.
-export function computeChord({ rows, cols, mines, adjacent, revealed, flagged, row, col }) {
+export function computeChord({
+  rows,
+  cols,
+  mines,
+  adjacent,
+  revealed,
+  flagged,
+  row,
+  col,
+  mask = null,
+}) {
   const rejected = { ok: false, reason: '', cells: [], gained: 0, hitMine: false }
   if (!inBounds(rows, cols, row, col)) {
     return { ...rejected, reason: CHORD_REASON.OUT_OF_BOUNDS }
   }
 
   const startIndex = indexOf(cols, row, col)
+  if (mask && mask[startIndex] !== 1) {
+    return { ...rejected, reason: CHORD_REASON.OCEAN }
+  }
   if (!revealed[startIndex]) {
     return { ...rejected, reason: CHORD_REASON.NOT_REVEALED }
   }
@@ -283,6 +323,7 @@ export function computeChord({ rows, cols, mines, adjacent, revealed, flagged, r
 
   for (const neighbor of neighbors) {
     if (flagged[neighbor.index] || workingRevealed[neighbor.index]) continue
+    if (mask && mask[neighbor.index] !== 1) continue
     const outcome = computeReveal({
       rows,
       cols,
@@ -292,6 +333,7 @@ export function computeChord({ rows, cols, mines, adjacent, revealed, flagged, r
       flagged,
       row: neighbor.row,
       col: neighbor.col,
+      mask,
     })
     if (outcome.hitMine) {
       return {
@@ -319,10 +361,11 @@ export function computeChord({ rows, cols, mines, adjacent, revealed, flagged, r
   }
 }
 
-// The board is solved when every non-mine cell has been revealed.
-export function isSolved({ rows, cols, mines, revealed }) {
+// The board is solved when every non-mine land cell has been revealed.
+export function isSolved({ rows, cols, mines, revealed, mask = null }) {
   const total = rows * cols
   for (let index = 0; index < total; index += 1) {
+    if (mask && mask[index] !== 1) continue
     if (!mines[index] && !revealed[index]) return false
   }
   return true
