@@ -1,4 +1,5 @@
 // Flat country map: draws province outlines and hit-tests the playable regions.
+// Outline points are [lng, mercatorRadians]; centers are plain [lng, lat].
 
 const DEG = Math.PI / 180
 const PADDING = 46
@@ -16,7 +17,7 @@ const PALETTE = Object.freeze({
   pill: 'rgba(255, 255, 255, 0.92)',
 })
 
-function mercator(lat) {
+function mercatorRadians(lat) {
   const clamped = Math.min(85, Math.max(-85, lat))
   return Math.log(Math.tan(Math.PI / 4 + (clamped * DEG) / 2))
 }
@@ -47,11 +48,11 @@ export function createCountryView(canvas) {
     let maxMerc = -Infinity
     for (const rings of Object.values(provinces)) {
       for (const ring of rings) {
-        for (const [lng, lat] of ring) {
+        for (const [lng, merc] of ring) {
           const x = lng * DEG
           if (x < minLng) minLng = x
           if (x > maxLng) maxLng = x
-          const y = mercator(lat)
+          const y = merc
           if (y < minMerc) minMerc = y
           if (y > maxMerc) maxMerc = y
         }
@@ -73,11 +74,15 @@ export function createCountryView(canvas) {
     return true
   }
 
-  function project(lng, lat) {
+  function project(lng, merc) {
     return {
       x: metric.cx + (lng * DEG - metric.centerLng) * metric.scale,
-      y: metric.cy - (mercator(lat) - metric.centerMerc) * metric.scale,
+      y: metric.cy - (merc - metric.centerMerc) * metric.scale,
     }
+  }
+
+  function projectPoint(lng, lat) {
+    return project(lng, mercatorRadians(lat))
   }
 
   function traceRings(rings) {
@@ -117,7 +122,7 @@ export function createCountryView(canvas) {
   }
 
   function drawLabel(region, highlighted) {
-    const position = project(region.center[0], region.center[1])
+    const position = projectPoint(region.center[0], region.center[1])
     const text = shortName(region.nameZh)
     context.font = `${highlighted ? '600 13px' : '500 12px'} "PingFang SC", "Microsoft YaHei", sans-serif`
     context.textAlign = 'center'

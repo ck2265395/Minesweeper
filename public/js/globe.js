@@ -17,8 +17,6 @@ const PALETTE = Object.freeze({
   globeEdge: 'rgba(59, 96, 148, 0.35)',
   land: '#dfe9f4',
   landStroke: 'rgba(74, 108, 152, 0.75)',
-  graticule: 'rgba(84, 116, 158, 0.18)',
-  equator: 'rgba(84, 116, 158, 0.32)',
   pin: '#2f5d92',
   pinPlayable: '#2563eb',
   pinLabel: '#101828',
@@ -52,11 +50,13 @@ function transformPoint(point, lambda, phi) {
   return { x: x1, y: y2, z: z2 }
 }
 
+// start/end are projected points: nx/ny are unit-sphere coordinates, x/y are
+// screen pixels. Interpolate on the unit sphere, never on screen pixels.
 function interpolateHorizon(start, end) {
   const span = end.z - start.z
   const t = span === 0 ? 0.5 : (HORIZON - start.z) / span
-  const x = start.x + t * (end.x - start.x)
-  const y = start.y + t * (end.y - start.y)
+  const x = start.nx + t * (end.nx - start.nx)
+  const y = start.ny + t * (end.ny - start.ny)
   const length = Math.hypot(x, y) || 1
   return { x: x / length, y: y / length, z: HORIZON }
 }
@@ -180,42 +180,52 @@ export function createGlobe(canvas, options = {}) {
     context.stroke()
   }
 
-  function drawGraticule() {
-    context.lineWidth = 1
-    for (let lng = -180; lng < 180; lng += 30) {
-      const points = []
-      for (let lat = -80; lat <= 80; lat += 4) {
-        points.push(project(lng, lat))
-      }
-      traceSegments(clipPolyline(points), false)
-      context.strokeStyle = lng === 0 ? PALETTE.equator : PALETTE.graticule
-      context.stroke()
+  function rimAnchor(point) {
+    const length = Math.hypot(point.nx, point.ny)
+    if (length < 1e-6) return null
+    return {
+      x: metric.cx + (point.nx / length) * (metric.radius + 0.5),
+      y: metric.cy - (point.ny / length) * (metric.radius + 0.5),
     }
-    for (let lat = -60; lat <= 60; lat += 30) {
-      const points = []
-      for (let lng = -180; lng <= 180; lng += 4) {
-        points.push(project(lng, lat))
+  }
+
+  // Fill a ring whose hidden half follows the silhouette instead of a straight
+  // chord, which would otherwise cut a visible line across the globe.
+  function fillRing(projected) {
+    const anchors = []
+    let hasVisible = false
+    let last = null
+    for (const point of projected) {
+      if (point.z > HORIZON) {
+        hasVisible = true
+        last = { x: point.x, y: point.y }
+      } else {
+        last = rimAnchor(point) || last
       }
-      traceSegments(clipPolyline(points), false)
-      context.strokeStyle = lat === 0 ? PALETTE.equator : PALETTE.graticule
-      context.stroke()
+      if (last) anchors.push(last)
     }
+    if (!hasVisible || anchors.length < 3) return
+    context.beginPath()
+    context.moveTo(anchors[0].x, anchors[0].y)
+    for (let index = 1; index < anchors.length; index += 1) {
+      context.lineTo(anchors[index].x, anchors[index].y)
+    }
+    context.closePath()
+    context.fillStyle = PALETTE.land
+    context.fill()
   }
 
   function drawOutlines() {
     for (const isoA2 of Object.keys(outlines)) {
       const rings = outlines[isoA2]
-      for (const ring of rings) {
+      rings.forEach((ring) => {
         const projected = ring.map(([lng, lat]) => project(lng, lat))
-        const segments = clipPolyline(projected)
-        if (segments.length === 0) continue
-        traceSegments(segments, true)
-        context.fillStyle = PALETTE.land
-        context.fill()
+        fillRing(projected)
+        traceSegments(clipPolyline(projected), false)
         context.strokeStyle = PALETTE.landStroke
         context.lineWidth = 0.7
         context.stroke()
-      }
+      })
     }
   }
 
@@ -350,7 +360,6 @@ export function createGlobe(canvas, options = {}) {
     context.fill()
 
     drawOcean()
-    drawGraticule()
     drawOutlines()
     drawPins(state)
     lastHover = state.hoverIso ?? null

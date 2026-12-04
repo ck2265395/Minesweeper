@@ -1,4 +1,5 @@
 // Holds the three-level view state and the per-region minesweeper games.
+// Country region files are loaded lazily from data/regions/{ISO}.json.
 
 import {
   GAME_STATUS,
@@ -24,45 +25,60 @@ export const VIEW = Object.freeze({
   REGION: 'region',
 })
 
-// Maps the local raster regions to the Natural Earth province codes.
-const LOCAL_REGION_CODES = Object.freeze({
-  beijing: 'CN-BJ',
-  tianjin: 'CN-TJ',
-  hebei: 'CN-HE',
-})
-
-const LOCAL_CODE_TO_ID = Object.freeze(
-  Object.fromEntries(Object.entries(LOCAL_REGION_CODES).map(([id, code]) => [code, id])),
-)
-
 const MINE_RATIO = 0.16
 const MIN_MINES = 8
+const SAFE_ZONE_CELLS = 9
+const DEG = Math.PI / 180
 
-// Keep the density constant across regions. A fixed cap made large regions
-// so sparse that a single click flooded across most of the province.
+// Same density across regions, but never more mines than the safe zone leaves room for.
 function mineCountFor(landCells) {
   const target = Math.round(landCells * MINE_RATIO)
-  return Math.min(Math.max(MIN_MINES, target), Math.max(MIN_MINES, landCells - 9))
+  const capacity = Math.max(1, landCells - SAFE_ZONE_CELLS)
+  return Math.max(1, Math.min(Math.max(MIN_MINES, target), capacity))
 }
 
-function mercator(lat) {
+function mercatorDeg(lat) {
   const clamped = Math.min(85, Math.max(-85, lat))
-  return Math.log(Math.tan(Math.PI / 4 + (clamped * Math.PI) / 360))
+  return Math.log(Math.tan(Math.PI / 4 + (clamped * DEG) / 2)) / DEG
 }
 
 function randomSeed() {
   return String(Math.floor(Math.random() * 1_000_000_000))
 }
 
-export function createStore({ world, regions }) {
-  const list = Array.isArray(world.countries) ? world.countries : []
+function runsToMask(runs, rows, cols) {
+  const mask = new Uint8Array(rows * cols)
+  for (let index = 0; index + 2 < runs.length; index += 3) {
+    const row = runs[index]
+    const start = runs[index + 1]
+    const length = runs[index + 2]
+    if (!Number.isInteger(row) || !Number.isInteger(start) || !Number.isInteger(length)) continue
+    if (row < 0 || row >= rows || start < 0 || start + length > cols) continue
+    mask.fill(1, row * cols + start, row * cols + start + length)
+  }
+  return mask
+}
+
+// Keeps one playable entry per ISO code; the data has a few duplicate territories.
+function pickCountries(list) {
+  const byIso = new Map()
+  for (const country of list) {
+    if (!/^[A-Z]{2}$/.test(country.isoA2 || '')) continue
+    const current = byIso.get(country.isoA2)
+    const size = Array.isArray(country.regions) ? country.regions.length : 0
+    const currentSize = current && Array.isArray(current.regions) ? current.regions.length : -1
+    if (!current || size > currentSize) byIso.set(country.isoA2, country)
+  }
+  return [...byIso.values()]
+}
+
+export function createStore({ world }) {
+  const list = pickCountries(Array.isArray(world.countries) ? world.countries : [])
   const countryByIso = new Map(list.map((country) => [country.isoA2, country]))
-  const localById = new Map((regions.regions || []).map((region) => [region.id, region]))
-  const grid = regions.grid
-  const cellLng = (grid.bboxDeg[2] - grid.bboxDeg[0]) / grid.cols
-  const originMerc = mercator(grid.originLat)
   const progress = loadProgress()
-  const cache = new Map()
+  const countryFiles = new Map()
+  const countryPromises = new Map()
+  const games = new Map()
   let view = { name: VIEW.GLOBE, isoA2: null, regionId: null }
   let game = null
 
@@ -78,20 +94,44 @@ export function createStore({ world, regions }) {
     return `${isoA2}:${regionId}`
   }
 
+  function loadCountryFile(isoA2) {
+    const loaded = countryFiles.get(isoA2)
+    if (loaded) return Promise.resolve(loaded)
+    const pending = countryPromises.get(isoA2)
+    if (pending) return pending
+    const promise = fetch(`./data/regions/${isoA2}.json`, { cache: 'no-cache' })
+      .then((response) => {
+        if (!response.ok) throw new Error(`${isoA2} -> ${response.status}`)
+        return response.json()
+      })
+      .then((data) => {
+        countryFiles.set(isoA2, data)
+        countryPromises.delete(isoA2)
+        return data
+      })
+      .catch((error) => {
+        countryPromises.delete(isoA2)
+        throw error
+      })
+    countryPromises.set(isoA2, promise)
+    return promise
+  }
+
   function regionMeta(isoA2, worldRegion) {
-    const regionId = LOCAL_CODE_TO_ID[worldRegion.isoCode] || null
+    const regionId = worldRegion.id || worldRegion.isoCode
     const key = regionId ? regionKey(isoA2, regionId) : null
     const entry = key ? progress[key] : null
     const saved = entry && entry.game ? entry.game : null
     const status = saved ? saved.status : GAME_STATUS.READY
-    const landCells = regionId ? localById.get(regionId).landCells : 0
+    const landCells = Number(worldRegion.landCells) || 0
     const revealed = saved && Array.isArray(saved.revealed) ? saved.revealed.length : 0
     return {
       isoCode: worldRegion.isoCode,
-      nameZh: worldRegion.nameZh || worldRegion.zhName || worldRegion.name,
+      nameZh: worldRegion.nameZh || worldRegion.zhName || worldRegion.name || regionId,
       center: worldRegion.center,
       regionId,
-      playable: Boolean(regionId),
+      landCells,
+      playable: Boolean(worldRegion.playable),
       status: entry ? status : 'idle',
       revealedPct: landCells > 0 ? Math.min(100, Math.round((revealed / landCells) * 100)) : 0,
       bestMs: entry ? entry.bestMs : null,
@@ -107,7 +147,7 @@ export function createStore({ world, regions }) {
 
   function canEnterCountry(isoA2) {
     const country = countryByIso.get(isoA2)
-    return Boolean(country && Array.isArray(country.regions) && country.regions.length > 0)
+    return Boolean(country && country.isPlayable && Array.isArray(country.regions) && country.regions.length > 0)
   }
 
   function countrySummary(isoA2) {
@@ -136,34 +176,35 @@ export function createStore({ world, regions }) {
     saveProgressEntry(key, progress[key])
   }
 
-  function loadGameFor(isoA2, regionId) {
+  function loadGameFor(isoA2, regionId, countryFile) {
     const key = regionKey(isoA2, regionId)
-    if (cache.has(key)) return cache.get(key)
-    const local = localById.get(regionId)
-    if (!local) return null
+    if (games.has(key)) return games.get(key)
+    const region = countryFile.regions[regionId]
+    if (!region) return null
+    const grid = region.grid
+    const mineCount = mineCountFor(region.landCells)
     const entry = progress[key]
     if (entry && entry.game) {
       try {
-        if (entry.game.mineCount !== mineCountFor(local.landCells)) {
-          throw new Error('stale mine layout')
-        }
-        const restored = importGame(entry.game, Date.now(), { mask: local.mask })
-        cache.set(key, restored)
+        if (entry.game.mineCount !== mineCount) throw new Error('stale mine layout')
+        const mask = runsToMask(region.runs, grid.rows, grid.cols)
+        const restored = importGame(entry.game, Date.now(), { mask })
+        games.set(key, restored)
         return restored
       } catch (error) {
         clearProgressEntry(key)
         delete progress[key]
       }
     }
-    const mineCount = mineCountFor(local.landCells)
+    const mask = runsToMask(region.runs, grid.rows, grid.cols)
     const created = createGame({
       rows: grid.rows,
       cols: grid.cols,
       mineCount,
       seed: `${isoA2}-${regionId}`,
-      mask: local.mask,
+      mask,
     })
-    cache.set(key, created)
+    games.set(key, created)
     saveEntry(key, created)
     return created
   }
@@ -174,19 +215,30 @@ export function createStore({ world, regions }) {
     persistView()
   }
 
-  function goCountry(isoA2) {
+  async function goCountry(isoA2) {
     if (!canEnterCountry(isoA2)) return false
+    try {
+      await loadCountryFile(isoA2)
+    } catch (error) {
+      return false
+    }
     view = { name: VIEW.COUNTRY, isoA2, regionId: null }
     game = null
     persistView()
     return true
   }
 
-  function goRegion(isoA2, regionId) {
-    const local = localById.get(regionId)
-    if (!local || !countryByIso.has(isoA2)) return false
+  async function goRegion(isoA2, regionId) {
+    if (!countryByIso.has(isoA2)) return false
+    let countryFile = null
+    try {
+      countryFile = await loadCountryFile(isoA2)
+    } catch (error) {
+      return false
+    }
+    if (!countryFile.regions || !countryFile.regions[regionId]) return false
     view = { name: VIEW.REGION, isoA2, regionId }
-    game = loadGameFor(isoA2, regionId)
+    game = loadGameFor(isoA2, regionId, countryFile)
     persistView()
     return Boolean(game)
   }
@@ -203,16 +255,16 @@ export function createStore({ world, regions }) {
     }
   }
 
-  function restoreLast() {
+  async function restoreLast() {
     const saved = loadViewState()
     if (!saved || typeof saved !== 'object') return
     if (saved.view === VIEW.COUNTRY && canEnterCountry(saved.isoA2)) {
-      view = { name: VIEW.COUNTRY, isoA2: saved.isoA2, regionId: null }
+      await goCountry(saved.isoA2)
       return
     }
-    if (saved.view === VIEW.REGION && canEnterCountry(saved.isoA2) && localById.has(saved.regionId)) {
-      view = { name: VIEW.REGION, isoA2: saved.isoA2, regionId: saved.regionId }
-      game = loadGameFor(saved.isoA2, saved.regionId)
+    if (saved.view === VIEW.REGION && canEnterCountry(saved.isoA2)) {
+      const entered = await goRegion(saved.isoA2, saved.regionId)
+      if (!entered) await goCountry(saved.isoA2)
     }
   }
 
@@ -227,25 +279,30 @@ export function createStore({ world, regions }) {
     return metaList.find((region) => region.regionId === view.regionId) || null
   }
 
+  function getCountryOutlines() {
+    if (!view.isoA2) return {}
+    const countryFile = countryFiles.get(view.isoA2)
+    if (!countryFile) return {}
+    const outlines = {}
+    for (const [regionId, region] of Object.entries(countryFile.regions)) {
+      if (Array.isArray(region.outlines)) outlines[regionId] = region.outlines
+    }
+    return outlines
+  }
+
   function outlineCells() {
     if (view.name !== VIEW.REGION) return null
-    const local = localById.get(view.regionId)
-    if (!local || !local.outline) return null
-    const geometry = local.outline.geometry || local.outline
-    const polygons =
-      geometry.type === 'Polygon'
-        ? [geometry.coordinates]
-        : geometry.type === 'MultiPolygon'
-          ? geometry.coordinates
-          : []
-    if (polygons.length === 0) return null
-    return polygons
-      .map((rings) => rings[0])
-      .filter((ring) => ring && ring.length > 2)
+    const countryFile = countryFiles.get(view.isoA2)
+    const region = countryFile && countryFile.regions[view.regionId]
+    if (!region || !Array.isArray(region.outlines)) return null
+    const grid = region.grid
+    const topMerc = mercatorDeg(grid.originLat)
+    return region.outlines
+      .filter((ring) => Array.isArray(ring) && ring.length > 2)
       .map((ring) =>
-        ring.map(([lng, lat]) => [
-          (lng - grid.originLng) / cellLng,
-          (originMerc - mercator(lat)) / grid.cellSizeMercator,
+        ring.map(([lng, mercRadians]) => [
+          (lng - grid.originLng) / grid.cellLng,
+          (topMerc - mercRadians / DEG) / grid.cellSizeMercator,
         ]),
       )
   }
@@ -285,6 +342,7 @@ export function createStore({ world, regions }) {
       return view.isoA2 ? countryByIso.get(view.isoA2) || null : null
     },
     getRegionMeta: currentRegionMeta,
+    getCountryOutlines,
     getOutlineCells: outlineCells,
     getMaskBounds: maskBounds,
     getSnapshot() {
@@ -315,17 +373,19 @@ export function createStore({ world, regions }) {
     },
     resetGame(seed) {
       if (view.name !== VIEW.REGION) return false
-      const local = localById.get(view.regionId)
-      if (!local) return false
-      const mineCount = mineCountFor(local.landCells)
+      const countryFile = countryFiles.get(view.isoA2)
+      const region = countryFile && countryFile.regions[view.regionId]
+      if (!region) return false
+      const grid = region.grid
+      const mineCount = mineCountFor(region.landCells)
       game = createGame({
         rows: grid.rows,
         cols: grid.cols,
         mineCount,
         seed: seed || randomSeed(),
-        mask: local.mask,
+        mask: runsToMask(region.runs, grid.rows, grid.cols),
       })
-      cache.set(regionKey(view.isoA2, view.regionId), game)
+      games.set(regionKey(view.isoA2, view.regionId), game)
       persistCurrent()
       return true
     },

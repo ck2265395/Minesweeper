@@ -66,7 +66,6 @@ const globe = createGlobe(mapCanvas, {
 const country = createCountryView(mapCanvas)
 
 let store = null
-let provinceData = null
 let wheelMode = loadWheelMode()
 let flagMode = false
 let hoverIso = null
@@ -382,7 +381,7 @@ function syncView() {
 
   if (view.name === VIEW.COUNTRY) {
     country.setData({
-      provinces: provinceData.provinces,
+      provinces: store.getCountryOutlines(),
       regions: store.regionsOf(view.isoA2),
     })
   } else if (view.name === VIEW.GLOBE) {
@@ -419,9 +418,9 @@ function goGlobe() {
   syncView()
 }
 
-function goCountry(isoA2) {
+async function goCountry(isoA2) {
   const info = store.countries.find((item) => item.isoA2 === isoA2)
-  if (!info || !info.isPlayable || !store.goCountry(isoA2)) {
+  if (!info || !info.isPlayable || !(await store.goCountry(isoA2))) {
     showToast('该国家暂未开放雷区')
     return
   }
@@ -430,8 +429,8 @@ function goCountry(isoA2) {
   syncView()
 }
 
-function goRegion(isoA2, regionId) {
-  if (!store.goRegion(isoA2, regionId)) {
+async function goRegion(isoA2, regionId) {
+  if (!(await store.goRegion(isoA2, regionId))) {
     showToast('该区域暂未开放')
     return
   }
@@ -743,18 +742,15 @@ async function loadJSON(path) {
 }
 
 async function boot() {
-  const [world, outlineData, provinces, regionData] = await Promise.all([
+  const [world, outlineData] = await Promise.all([
     loadJSON('./data/world.json'),
     loadJSON('./data/world-outlines.json'),
-    loadJSON('./data/china-provinces.json'),
-    loadJSON('./data/regions.json'),
   ])
 
-  provinceData = provinces
-  store = createStore({ world, regions: regionData })
+  store = createStore({ world })
   globe.setData({ countries: store.countries, outlines: outlineData.outlines })
 
-  store.restoreLast()
+  await store.restoreLast()
   syncView()
 
   const resizeObserver = new ResizeObserver(() => {
