@@ -45,7 +45,12 @@ server.listen(config.port, config.host, () => {
   console.log('')
   console.log('  扫雷世界 · 共享世界')
   console.log(`  浏览器地址: http://localhost:${config.port}/`)
-  console.log(`  飞书 OAuth: ${config.feishu.configured ? '已配置' : '未配置（仅可浏览）'}`)
+  const authLabel = !config.authEnabled
+    ? '已关闭（游客模式）'
+    : config.feishu.configured
+      ? '已配置'
+      : '未配置（仅可浏览）'
+  console.log(`  飞书 OAuth: ${authLabel}`)
   console.log(`  状态文件:   ${config.stateFile}`)
   console.log('  停止服务: Ctrl+C')
   console.log('')

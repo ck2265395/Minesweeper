@@ -6,6 +6,17 @@ import { STATE_COOKIE } from './session.js'
 
 const BODY_LIMIT = 16 * 1024
 
+// Identity used while AUTH_ENABLED=false so the shared world stays playable
+// without any Feishu credentials.
+const GUEST_PROFILE = Object.freeze({ openId: 'guest', name: '游客', avatarUrl: '' })
+const GUEST_SESSION = Object.freeze({
+  sid: null,
+  openId: GUEST_PROFILE.openId,
+  name: GUEST_PROFILE.name,
+  avatarUrl: '',
+  isGuest: true,
+})
+
 function sendJson(res, status, payload, headers = {}) {
   const body = JSON.stringify(payload)
   res.writeHead(status, {
@@ -73,6 +84,7 @@ function sessionProfile(session) {
 
 export function createApiRouter({ config, session, feishu, store, gameService, logger = console }) {
   function currentSession(req) {
+    if (!config.authEnabled) return GUEST_SESSION
     const payload = session.readSession(req.headers.cookie)
     if (!payload) return null
     if (store.isSessionRevoked(payload.sid)) return null
@@ -91,6 +103,10 @@ export function createApiRouter({ config, session, feishu, store, gameService, l
       return
     }
     const returnTo = url.searchParams.get('returnTo') || '/'
+    if (!config.authEnabled) {
+      redirect(res, withQuery('/', 'authError', 'login-disabled'))
+      return
+    }
     if (!config.feishu.configured) {
       redirect(res, withQuery('/', 'authError', 'feishu-not-configured'))
       return
@@ -102,6 +118,10 @@ export function createApiRouter({ config, session, feishu, store, gameService, l
   async function handleAuthCallback(req, res, url) {
     if (req.method !== 'GET') {
       fail(res, 405, 'method-not-allowed')
+      return
+    }
+    if (!config.authEnabled) {
+      redirect(res, withQuery('/', 'authError', 'login-disabled'))
       return
     }
     const code = url.searchParams.get('code')

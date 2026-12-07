@@ -5,10 +5,10 @@
   "type": "module",
   "description": "Teaching Minesweeper board built with vanilla JavaScript, Canvas, and Node.js.",
   "scripts": {
-    "start": "node server/server.js",
+    "start": "node --env-file-if-exists=.env server/server.js",
     "test": "node --test"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.9"
   }
 }

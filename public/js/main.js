@@ -137,7 +137,12 @@ function isAdmin() {
   return Boolean(authState.user && authState.user.isAdmin)
 }
 
+function isAuthDisabled() {
+  return Boolean(authState.config && authState.config.authEnabled === false)
+}
+
 function showAuthGate() {
+  if (isAuthDisabled()) return
   const configured = !authState.config || authState.config.feishuConfigured !== false
   authGateNote.hidden = configured
   if (!configured) {
@@ -152,6 +157,7 @@ function hideAuthGate() {
 }
 
 function authErrorMessage(code) {
+  if (code === 'login-disabled') return '已关闭飞书登录，游客可直接游玩'
   if (code === 'feishu-not-configured') return '服务器尚未配置飞书应用，当前只能浏览'
   if (code === 'invalid-state') return '登录状态校验失败，请重新登录'
   if (code === 'feishu-oauth-failed') return '飞书授权未完成，请重试'
@@ -174,6 +180,10 @@ function consumeAuthError() {
 }
 
 function beginLogin() {
+  if (isAuthDisabled()) {
+    showToast('飞书登录已关闭，游客可直接游玩', 3200)
+    return
+  }
   if (authState.config && authState.config.feishuConfigured === false) {
     showToast('服务器未配置飞书登录，当前只能浏览', 4000)
     return
@@ -183,6 +193,10 @@ function beginLogin() {
 
 function renderAuthBar() {
   const user = authState.user
+  if (isAuthDisabled()) {
+    authBar.replaceChildren(span('auth-guest', '游客模式 · 无需登录'))
+    return
+  }
   if (!user) {
     const button = document.createElement('button')
     button.type = 'button'

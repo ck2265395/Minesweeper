@@ -31,6 +31,8 @@ export function loadConfig(env = process.env) {
   const sessionSecret = text(env.SESSION_SECRET)
   const ttlHours = Number(env.SESSION_TTL_HOURS) || DEFAULT_TTL_HOURS
   const secure = readBoolean(env.COOKIE_SECURE, redirectUrl.startsWith('https://'))
+  // Global switch: when disabled nobody logs in and every visitor acts as a guest.
+  const authEnabled = readBoolean(env.AUTH_ENABLED, true)
   const stateFile =
     text(env.WORLD_STATE_FILE) || path.resolve(PROJECT_ROOT, 'data', 'world-state.json')
 
@@ -39,6 +41,7 @@ export function loadConfig(env = process.env) {
     host,
     publicRoot: path.resolve(PROJECT_ROOT, 'public'),
     stateFile,
+    authEnabled,
     feishu: {
       appId,
       appSecret,
@@ -60,6 +63,7 @@ export function loadConfig(env = process.env) {
 
 export function publicConfig(config) {
   return {
+    authEnabled: config.authEnabled,
     feishuConfigured: config.feishu.configured,
     adminConfigured: Boolean(config.feishu.adminId),
     sessionSecure: config.session.secure,

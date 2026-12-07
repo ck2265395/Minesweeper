@@ -849,6 +849,19 @@ span.country-flag {
   color: var(--text);
 }
 
+.auth-guest {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px dashed var(--border);
+  background: var(--surface-solid);
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .auth-user {
   display: flex;
   align-items: center;
