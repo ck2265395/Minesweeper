@@ -53,6 +53,7 @@
           <button type="button" class="back-button" id="back-button" aria-label="返回上一级" hidden>←</button>
           <nav class="breadcrumb" id="breadcrumb" aria-label="当前位置"></nav>
           <div class="hud" id="hud"></div>
+          <div class="auth-bar" id="auth-bar" aria-label="账号"></div>
         </header>
 
         <section class="stage">
@@ -104,6 +105,21 @@
       </main>
     </div>
 
-    <script type="module" src="./js/main.js?v=34"></script>
+    <div class="auth-gate" id="auth-gate" hidden>
+      <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-gate-title">
+        <p class="eyebrow">SHARED WORLD</p>
+        <h2 id="auth-gate-title">登录后继续</h2>
+        <p class="auth-copy">
+          浏览地球、国家与区域不需要登录。挖掘、插旗或连开会修改共享世界，需要用飞书账号登录。
+        </p>
+        <p class="auth-note" id="auth-gate-note" hidden></p>
+        <div class="auth-actions">
+          <button class="button primary" type="button" id="auth-gate-login">飞书登录</button>
+          <button class="button ghost" type="button" id="auth-gate-dismiss">暂不登录</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./js/main.js?v=35"></script>
   </body>
 </html>

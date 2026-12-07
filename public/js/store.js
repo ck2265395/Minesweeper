@@ -1,23 +1,9 @@
-// Holds the three-level view state and the per-region minesweeper games.
-// Country region files are loaded lazily from data/regions/{ISO}.json.
+// Holds the three-level view state and talks to the authoritative server.
+// The server owns the shared world; the browser only keeps the current camera
+// view and lightweight personal settings, and never overwrites world progress
+// from older localStorage snapshots.
 
-import {
-  GAME_STATUS,
-  createGame,
-  exportGame,
-  getSnapshot,
-  importGame,
-  reveal,
-  chord,
-  toggleFlag,
-} from './state.js'
-import {
-  clearProgressEntry,
-  loadProgress,
-  loadViewState,
-  saveProgressEntry,
-  saveViewState,
-} from './storage.js'
+import { loadViewState, saveViewState } from './storage.js'
 
 export const VIEW = Object.freeze({
   GLOBE: 'globe',
@@ -25,25 +11,12 @@ export const VIEW = Object.freeze({
   REGION: 'region',
 })
 
-const MINE_RATIO = 0.16
-const MIN_MINES = 8
-const SAFE_ZONE_CELLS = 9
+const SNAPSHOT_VERSION = 1
 const DEG = Math.PI / 180
-
-// Same density across regions, but never more mines than the safe zone leaves room for.
-function mineCountFor(landCells) {
-  const target = Math.round(landCells * MINE_RATIO)
-  const capacity = Math.max(1, landCells - SAFE_ZONE_CELLS)
-  return Math.max(1, Math.min(Math.max(MIN_MINES, target), capacity))
-}
 
 function mercatorDeg(lat) {
   const clamped = Math.min(85, Math.max(-85, lat))
   return Math.log(Math.tan(Math.PI / 4 + (clamped * DEG) / 2)) / DEG
-}
-
-function randomSeed() {
-  return String(Math.floor(Math.random() * 1_000_000_000))
 }
 
 function runsToMask(runs, rows, cols) {
@@ -72,15 +45,85 @@ function pickCountries(list) {
   return [...byIso.values()]
 }
 
+function createActionId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function elapsedOf(payload, at = Date.now()) {
+  if (payload.status === 'ready' || !Number.isFinite(payload.startedAt)) return 0
+  const end = Number.isFinite(payload.endedAt) ? payload.endedAt : at
+  return Math.max(0, end - payload.startedAt)
+}
+
+async function requestJson(path, options = {}) {
+  const response = await fetch(path, {
+    cache: 'no-store',
+    credentials: 'same-origin',
+    ...options,
+  })
+  let payload = null
+  try {
+    payload = await response.json()
+  } catch (error) {
+    payload = null
+  }
+  if (!response.ok) {
+    const reason = (payload && payload.desc) || `http-${response.status}`
+    const failure = new Error(reason)
+    failure.status = response.status
+    failure.reason = reason
+    throw failure
+  }
+  return payload ? payload.data : null
+}
+
+function buildSnapshot(payload, region) {
+  const size = payload.rows * payload.cols
+  const revealed = new Uint8Array(size)
+  for (const index of payload.revealed || []) {
+    if (Number.isInteger(index) && index >= 0 && index < size) revealed[index] = 1
+  }
+  const flagged = new Uint8Array(size)
+  for (const index of payload.flagged || []) {
+    if (Number.isInteger(index) && index >= 0 && index < size) flagged[index] = 1
+  }
+  const adjacent = new Uint8Array(size)
+  for (const [key, value] of Object.entries(payload.adjacent || {})) {
+    const index = Number(key)
+    if (Number.isInteger(index) && index >= 0 && index < size) adjacent[index] = Number(value) || 0
+  }
+  let mines = null
+  if (Array.isArray(payload.mines)) {
+    mines = new Uint8Array(size)
+    for (const index of payload.mines) {
+      if (Number.isInteger(index) && index >= 0 && index < size) mines[index] = 1
+    }
+  }
+  return {
+    ...payload,
+    version: SNAPSHOT_VERSION,
+    mask: region ? region.mask : null,
+    revealed,
+    flagged,
+    adjacent,
+    mines,
+    elapsedMs: elapsedOf(payload),
+  }
+}
+
 export function createStore({ world }) {
   const list = pickCountries(Array.isArray(world.countries) ? world.countries : [])
   const countryByIso = new Map(list.map((country) => [country.isoA2, country]))
-  const progress = loadProgress()
   const countryFiles = new Map()
   const countryPromises = new Map()
-  const games = new Map()
   let view = { name: VIEW.GLOBE, isoA2: null, regionId: null }
-  let game = null
+  let worldRegions = {}
+  let current = null
+  let currentRegion = null
+  let player = null
 
   function persistView() {
     if (view.name === VIEW.GLOBE) {
@@ -117,14 +160,27 @@ export function createStore({ world }) {
     return promise
   }
 
+  function hasSnapshotFor(isoA2, regionId) {
+    return (
+      current &&
+      view.name === VIEW.REGION &&
+      view.isoA2 === isoA2 &&
+      view.regionId === regionId
+    )
+  }
+
   function regionMeta(isoA2, worldRegion) {
     const regionId = worldRegion.id || worldRegion.isoCode
     const key = regionId ? regionKey(isoA2, regionId) : null
-    const entry = key ? progress[key] : null
-    const saved = entry && entry.game ? entry.game : null
-    const status = saved ? saved.status : GAME_STATUS.READY
+    const record = key ? worldRegions[key] : null
     const landCells = Number(worldRegion.landCells) || 0
-    const revealed = saved && Array.isArray(saved.revealed) ? saved.revealed.length : 0
+    let status = record ? record.status : 'idle'
+    let revealedCount = record ? Number(record.revealedCount) || 0 : 0
+    let bestMs = record && Number.isFinite(record.bestMs) ? record.bestMs : null
+    if (key && hasSnapshotFor(isoA2, regionId)) {
+      status = current.status
+      revealedCount = current.revealedCount
+    }
     return {
       isoCode: worldRegion.isoCode,
       nameZh: worldRegion.nameZh || worldRegion.zhName || worldRegion.name || regionId,
@@ -132,10 +188,10 @@ export function createStore({ world }) {
       regionId,
       landCells,
       playable: Boolean(worldRegion.playable),
-      status: entry ? status : 'idle',
-      revealedPct: landCells > 0 ? Math.min(100, Math.round((revealed / landCells) * 100)) : 0,
-      bestMs: entry ? entry.bestMs : null,
-      updatedAt: entry ? entry.updatedAt : null,
+      status,
+      revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
+      bestMs,
+      updatedAt: record ? record.updatedAt : null,
     }
   }
 
@@ -147,7 +203,9 @@ export function createStore({ world }) {
 
   function canEnterCountry(isoA2) {
     const country = countryByIso.get(isoA2)
-    return Boolean(country && country.isPlayable && Array.isArray(country.regions) && country.regions.length > 0)
+    return Boolean(
+      country && country.isPlayable && Array.isArray(country.regions) && country.regions.length > 0,
+    )
   }
 
   function countrySummary(isoA2) {
@@ -156,62 +214,61 @@ export function createStore({ world }) {
     return {
       total: metaList.length,
       playable: playable.length,
-      playing: playable.filter((region) => region.status === GAME_STATUS.PLAYING).length,
-      done: playable.filter((region) => region.status === GAME_STATUS.WON).length,
+      playing: playable.filter((region) => region.status === 'playing').length,
+      done: playable.filter((region) => region.status === 'won').length,
     }
   }
 
-  function saveEntry(key, nextGame) {
-    const previous = progress[key]
-    const snapshot = getSnapshot(nextGame)
-    let bestMs = previous ? previous.bestMs : null
-    if (nextGame.status === GAME_STATUS.WON) {
-      bestMs = bestMs === null ? snapshot.elapsedMs : Math.min(bestMs, snapshot.elapsedMs)
-    }
-    progress[key] = {
-      game: exportGame(nextGame),
-      bestMs,
-      updatedAt: Date.now(),
-    }
-    saveProgressEntry(key, progress[key])
+  function applySnapshot(isoA2, regionId, payload) {
+    if (!payload) return null
+    const countryFile = countryFiles.get(isoA2)
+    const region = countryFile && countryFile.regions ? countryFile.regions[regionId] : null
+    current = buildSnapshot(payload, region)
+    currentRegion = { isoA2, regionId }
+    updateWorldEntry(isoA2, regionId, payload)
+    if (payload.player) player = payload.player
+    return current
   }
 
-  function loadGameFor(isoA2, regionId, countryFile) {
+  function updateWorldEntry(isoA2, regionId, payload) {
     const key = regionKey(isoA2, regionId)
-    if (games.has(key)) return games.get(key)
-    const region = countryFile.regions[regionId]
-    if (!region) return null
-    const grid = region.grid
-    const mineCount = mineCountFor(region.landCells)
-    const entry = progress[key]
-    if (entry && entry.game) {
-      try {
-        if (entry.game.mineCount !== mineCount) throw new Error('stale mine layout')
-        const mask = runsToMask(region.runs, grid.rows, grid.cols)
-        const restored = importGame(entry.game, Date.now(), { mask })
-        games.set(key, restored)
-        return restored
-      } catch (error) {
-        clearProgressEntry(key)
-        delete progress[key]
-      }
+    const existing = worldRegions[key] || {}
+    const landCells = Number(payload.landCells) || 0
+    const revealedCount = Number(payload.revealedCount) || 0
+    worldRegions[key] = {
+      status: payload.status,
+      seed: payload.seed,
+      landCells,
+      revealedCount,
+      revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
+      bestMs: existing.bestMs === undefined ? null : existing.bestMs,
+      updatedAt: payload.updatedAt,
     }
-    const mask = runsToMask(region.runs, grid.rows, grid.cols)
-    const created = createGame({
-      rows: grid.rows,
-      cols: grid.cols,
-      mineCount,
-      seed: `${isoA2}-${regionId}`,
-      mask,
-    })
-    games.set(key, created)
-    saveEntry(key, created)
-    return created
+  }
+
+  async function refreshWorld() {
+    const data = await requestJson('/api/world')
+    if (!data) return null
+    worldRegions = data.regions || {}
+    player = data.player || null
+    return data
+  }
+
+  async function refreshCurrentGame() {
+    if (view.name !== VIEW.REGION) return null
+    const data = await requestJson(
+      `/api/game/${encodeURIComponent(view.isoA2)}/${encodeURIComponent(view.regionId)}`,
+    )
+    if (!data || !data.snapshot) return null
+    applySnapshot(view.isoA2, view.regionId, data.snapshot)
+    if (data.player) player = data.player
+    return current
   }
 
   function goGlobe() {
     view = { name: VIEW.GLOBE, isoA2: null, regionId: null }
-    game = null
+    current = null
+    currentRegion = null
     persistView()
   }
 
@@ -223,7 +280,8 @@ export function createStore({ world }) {
       return false
     }
     view = { name: VIEW.COUNTRY, isoA2, regionId: null }
-    game = null
+    current = null
+    currentRegion = null
     persistView()
     return true
   }
@@ -238,15 +296,23 @@ export function createStore({ world }) {
     }
     if (!countryFile.regions || !countryFile.regions[regionId]) return false
     view = { name: VIEW.REGION, isoA2, regionId }
-    game = loadGameFor(isoA2, regionId, countryFile)
+    try {
+      await refreshCurrentGame()
+    } catch (error) {
+      view = { name: VIEW.COUNTRY, isoA2, regionId: null }
+      current = null
+      currentRegion = null
+      return false
+    }
     persistView()
-    return Boolean(game)
+    return Boolean(current)
   }
 
   function goBack() {
     if (view.name === VIEW.REGION) {
       view = { name: VIEW.COUNTRY, isoA2: view.isoA2, regionId: null }
-      game = null
+      current = null
+      currentRegion = null
       persistView()
       return
     }
@@ -266,11 +332,6 @@ export function createStore({ world }) {
       const entered = await goRegion(saved.isoA2, saved.regionId)
       if (!entered) await goCountry(saved.isoA2)
     }
-  }
-
-  function persistCurrent() {
-    if (!game || view.name !== VIEW.REGION) return
-    saveEntry(regionKey(view.isoA2, view.regionId), game)
   }
 
   function currentRegionMeta() {
@@ -308,14 +369,15 @@ export function createStore({ world }) {
   }
 
   function maskBounds() {
-    if (!game || !game.mask) return null
+    const mask = current ? current.mask : null
+    if (!current || !mask) return null
     let minRow = Infinity
     let minCol = Infinity
     let maxRow = -Infinity
     let maxCol = -Infinity
-    for (let row = 0; row < game.rows; row += 1) {
-      for (let col = 0; col < game.cols; col += 1) {
-        if (game.mask[row * game.cols + col] !== 1) continue
+    for (let row = 0; row < current.rows; row += 1) {
+      for (let col = 0; col < current.cols; col += 1) {
+        if (mask[row * current.cols + col] !== 1) continue
         if (row < minRow) minRow = row
         if (row > maxRow) maxRow = row
         if (col < minCol) minCol = col
@@ -324,6 +386,71 @@ export function createStore({ world }) {
     }
     if (!Number.isFinite(minRow)) return null
     return { minRow, minCol, maxRow, maxCol }
+  }
+
+  function getSnapshot() {
+    if (!current) return null
+    return { ...current, elapsedMs: elapsedOf(current) }
+  }
+
+  async function sendAction(action, row, col) {
+    if (view.name !== VIEW.REGION || !currentRegion) {
+      return { ok: false, reason: 'no-region' }
+    }
+    const payload = {
+      isoA2: currentRegion.isoA2,
+      regionId: currentRegion.regionId,
+      action,
+      row,
+      col,
+      actionId: createActionId(),
+    }
+    try {
+      const data = await requestJson('/api/actions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      applySnapshot(currentRegion.isoA2, currentRegion.regionId, data && data.snapshot)
+      if (data && data.player) player = data.player
+      refreshWorld().catch(() => {})
+      return { ok: true, ...(data ? data.result : {}) }
+    } catch (error) {
+      if (error.status === 401) {
+        return { ok: false, authRequired: true, reason: error.reason }
+      }
+      if (error.status === 409) {
+        // The shared world may have moved on; pull the authoritative snapshot.
+        refreshCurrentGame().catch(() => {})
+      }
+      return { ok: false, reason: error.reason || error.message, status: error.status }
+    }
+  }
+
+  async function resetGame(seed) {
+    if (view.name !== VIEW.REGION || !currentRegion) {
+      return { ok: false, reason: 'no-region' }
+    }
+    const payload = {
+      isoA2: currentRegion.isoA2,
+      regionId: currentRegion.regionId,
+    }
+    if (seed) payload.seed = String(seed)
+    try {
+      const data = await requestJson('/api/admin/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      applySnapshot(currentRegion.isoA2, currentRegion.regionId, data && data.snapshot)
+      refreshWorld().catch(() => {})
+      return { ok: true, seed: data && data.snapshot ? data.snapshot.seed : '' }
+    } catch (error) {
+      if (error.status === 401) {
+        return { ok: false, authRequired: true, reason: error.reason }
+      }
+      return { ok: false, reason: error.reason || error.message, status: error.status }
+    }
   }
 
   return {
@@ -351,49 +478,26 @@ export function createStore({ world }) {
       const region = countryFile && countryFile.regions[view.regionId]
       return region && region.grid ? { ...region.grid } : null
     },
-    getSnapshot() {
-      return game ? getSnapshot(game) : null
+    getSnapshot,
+    getPlayer() {
+      return player
     },
+    refreshWorld,
+    refreshCurrentGame,
     goGlobe,
     goCountry,
     goRegion,
     goBack,
     restoreLast,
     reveal(row, col) {
-      if (!game) return null
-      const result = reveal(game, row, col)
-      if (result.ok) persistCurrent()
-      return result
+      return sendAction('reveal', row, col)
     },
     chord(row, col) {
-      if (!game) return null
-      const result = chord(game, row, col)
-      if (result.ok) persistCurrent()
-      return result
+      return sendAction('chord', row, col)
     },
     flag(row, col) {
-      if (!game) return null
-      const result = toggleFlag(game, row, col)
-      if (result.ok) persistCurrent()
-      return result
+      return sendAction('flag', row, col)
     },
-    resetGame(seed) {
-      if (view.name !== VIEW.REGION) return false
-      const countryFile = countryFiles.get(view.isoA2)
-      const region = countryFile && countryFile.regions[view.regionId]
-      if (!region) return false
-      const grid = region.grid
-      const mineCount = mineCountFor(region.landCells)
-      game = createGame({
-        rows: grid.rows,
-        cols: grid.cols,
-        mineCount,
-        seed: seed || randomSeed(),
-        mask: runsToMask(region.runs, grid.rows, grid.cols),
-      })
-      games.set(regionKey(view.isoA2, view.regionId), game)
-      persistCurrent()
-      return true
-    },
+    resetGame,
   }
 }

@@ -1,6 +1,14 @@
 // Entry point: globe overview -> country map -> region board, one shared store.
 
 import { attachInput } from './input.js'
+import {
+  getAuth,
+  initAuth,
+  refreshAuth,
+  logout,
+  onAuthChange,
+  startLogin,
+} from './auth.js'
 import { createCamera } from './camera.js'
 import { createCountryView } from './country.js'
 import { createGlobe } from './globe.js'
@@ -63,6 +71,11 @@ const zoomInButton = document.querySelector('#zoom-in')
 const zoomResetButton = document.querySelector('#zoom-reset')
 const flagModeButton = document.querySelector('#flag-mode')
 const wheelModeSelect = document.querySelector('#wheel-mode')
+const authBar = document.querySelector('#auth-bar')
+const authGate = document.querySelector('#auth-gate')
+const authGateNote = document.querySelector('#auth-gate-note')
+const authGateLogin = document.querySelector('#auth-gate-login')
+const authGateDismiss = document.querySelector('#auth-gate-dismiss')
 
 const camera = createCamera()
 const renderer = createRenderer(boardCanvas, camera)
@@ -87,6 +100,8 @@ let lastTap = null
 let activeFilter = 'all'
 let mapDrag = null
 let toastTimer = 0
+let authState = getAuth()
+let actionPending = false
 const expanded = new Set()
 
 /* ---------- helpers ---------- */
@@ -115,6 +130,141 @@ function showToast(text, duration = 2200) {
 function isMapView() {
   return store.getView().name !== VIEW.REGION
 }
+
+/* ---------- account ---------- */
+
+function isAdmin() {
+  return Boolean(authState.user && authState.user.isAdmin)
+}
+
+function showAuthGate() {
+  const configured = !authState.config || authState.config.feishuConfigured !== false
+  authGateNote.hidden = configured
+  if (!configured) {
+    authGateNote.textContent = '服务器尚未配置飞书 OAuth 环境变量，管理员配置后即可登录。'
+  }
+  authGate.hidden = false
+  authGateLogin.focus()
+}
+
+function hideAuthGate() {
+  authGate.hidden = true
+}
+
+function authErrorMessage(code) {
+  if (code === 'feishu-not-configured') return '服务器尚未配置飞书应用，当前只能浏览'
+  if (code === 'invalid-state') return '登录状态校验失败，请重新登录'
+  if (code === 'feishu-oauth-failed') return '飞书授权未完成，请重试'
+  if (code === 'signin-failed') return '登录失败，请稍后重试'
+  return '登录未完成，请重试'
+}
+
+function consumeAuthError() {
+  const params = new URLSearchParams(window.location.search)
+  const code = params.get('authError')
+  if (!code) return
+  params.delete('authError')
+  const query = params.toString()
+  window.history.replaceState(
+    {},
+    '',
+    `${window.location.pathname}${query ? `?${query}` : ''}`,
+  )
+  showToast(authErrorMessage(code), 5000)
+}
+
+function beginLogin() {
+  if (authState.config && authState.config.feishuConfigured === false) {
+    showToast('服务器未配置飞书登录，当前只能浏览', 4000)
+    return
+  }
+  startLogin(`${window.location.pathname}${window.location.search}`)
+}
+
+function renderAuthBar() {
+  const user = authState.user
+  if (!user) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'auth-login'
+    button.textContent = '飞书登录'
+    button.addEventListener('click', beginLogin)
+    authBar.replaceChildren(button)
+    return
+  }
+  const wrap = document.createElement('div')
+  wrap.className = 'auth-user'
+  if (user.avatarUrl) {
+    const avatar = document.createElement('img')
+    avatar.className = 'auth-avatar'
+    avatar.src = user.avatarUrl
+    avatar.alt = ''
+    avatar.referrerPolicy = 'no-referrer'
+    wrap.append(avatar)
+  } else {
+    wrap.append(span('auth-avatar-fallback', (user.name || '?').slice(0, 1).toUpperCase()))
+  }
+  const identity = document.createElement('div')
+  identity.className = 'auth-identity'
+  identity.append(span('auth-name', user.name || '飞书用户'))
+  identity.append(span('auth-meta', `胜局 ${user.wins || 0} · 揭格 ${user.reveals || 0}`))
+  wrap.append(identity)
+  if (user.isAdmin) wrap.append(span('auth-badge', '管理员'))
+  const logoutButton = document.createElement('button')
+  logoutButton.type = 'button'
+  logoutButton.className = 'auth-logout'
+  logoutButton.textContent = '退出'
+  logoutButton.addEventListener('click', handleLogout)
+  wrap.append(logoutButton)
+  authBar.replaceChildren(wrap)
+}
+
+function syncAdminTools() {
+  const editable = isAdmin()
+  const seedField = seedInput.closest('.seed-field')
+  if (seedField) seedField.hidden = !editable
+  newGameButton.hidden = !editable
+  applySeedButton.hidden = !editable
+}
+
+function applyAuth(next) {
+  authState = next
+  renderAuthBar()
+  syncAdminTools()
+}
+
+async function handleLogout() {
+  hideAuthGate()
+  await logout()
+  showToast('已退出登录，共享世界只读', 3200)
+}
+
+async function handleAuthExpired() {
+  await refreshAuth()
+  showAuthGate()
+  showToast('登录已失效，请重新登录', 3500)
+}
+
+onAuthChange((next) => {
+  applyAuth(next)
+  if (!store) return
+  store
+    .refreshWorld()
+    .then(() => {
+      renderHud()
+      renderSidebar()
+    })
+    .catch(() => {})
+  if (store.getView().name === VIEW.REGION) {
+    store
+      .refreshCurrentGame()
+      .then(() => {
+        renderBoard()
+        renderHud()
+      })
+      .catch(() => {})
+  }
+})
 
 /* ---------- map imagery status ---------- */
 
@@ -493,6 +643,7 @@ function syncView() {
   viewHint.hidden = isRegion
   resetTileStatus()
   syncLightToggle()
+  syncAdminTools()
 
   if (view.name === VIEW.COUNTRY) {
     country.setData({
@@ -576,23 +727,50 @@ function afterBoardAction(result) {
   }
 }
 
+function showActionFailure(reason) {
+  if (reason === 'ocean') showToast('这里是海洋，不能操作')
+  else if (reason === 'finished') showToast('本局已经结束')
+  else if (reason === 'flagged') showToast('该格已插旗')
+  else if (reason === 'already-revealed') return
+  else if (reason === 'login-required') showAuthGate()
+  else showToast('操作未生效，请重试')
+}
+
+async function runAction(action, cell) {
+  if (actionPending) return
+  if (!authState.user) {
+    showAuthGate()
+    return
+  }
+  actionPending = true
+  try {
+    const result = await store[action](cell.row, cell.col)
+    if (!result) return
+    if (result.authRequired) {
+      await handleAuthExpired()
+      return
+    }
+    if (!result.ok) {
+      showActionFailure(result.reason)
+      return
+    }
+    afterBoardAction(action === 'flag' ? null : result)
+  } finally {
+    actionPending = false
+  }
+}
+
 function handleReveal(cell) {
-  const result = store.reveal(cell.row, cell.col)
-  if (!result || !result.ok) return
-  afterBoardAction(result)
+  return runAction('reveal', cell)
 }
 
 function handleChord(cell) {
-  const result = store.chord(cell.row, cell.col)
-  if (!result || !result.ok) return
-  afterBoardAction(result)
+  return runAction('chord', cell)
 }
 
 function handleFlag(cell) {
-  const result = store.flag(cell.row, cell.col)
   lastTap = null
-  if (!result || !result.ok) return
-  afterBoardAction()
+  return runAction('flag', cell)
 }
 
 function handleTap(cell) {
@@ -627,8 +805,20 @@ function handleTap(cell) {
   handleReveal(cell)
 }
 
-function startNewGame(seed) {
-  if (!store.resetGame(seed)) return
+async function startNewGame(seed) {
+  if (!isAdmin()) {
+    showToast('仅管理员可以重置区域', 3000)
+    return
+  }
+  const result = await store.resetGame(seed)
+  if (!result || !result.ok) {
+    if (result && result.authRequired) {
+      await handleAuthExpired()
+      return
+    }
+    showToast(result && result.status === 403 ? '仅管理员可以重置区域' : '重置失败，请重试')
+    return
+  }
   renderer.cancelAnimation()
   hoverCell = null
   lastTap = null
@@ -814,7 +1004,17 @@ backButton.addEventListener('click', goBack)
 
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return
+  if (!authGate.hidden) {
+    hideAuthGate()
+    return
+  }
   goBack()
+})
+
+authGateLogin.addEventListener('click', beginLogin)
+authGateDismiss.addEventListener('click', hideAuthGate)
+authGate.addEventListener('click', (event) => {
+  if (event.target === authGate) hideAuthGate()
 })
 
 newGameButton.addEventListener('click', () => {
@@ -867,6 +1067,8 @@ async function loadJSON(path) {
 }
 
 async function boot() {
+  applyAuth(await initAuth())
+
   const [world, outlineData] = await Promise.all([
     loadJSON('./data/world.json'),
     loadJSON('./data/world-outlines.json'),
@@ -875,7 +1077,9 @@ async function boot() {
   store = createStore({ world })
   globe.setData({ countries: store.countries, outlines: outlineData.outlines })
 
+  await store.refreshWorld().catch(() => null)
   await store.restoreLast()
+  consumeAuthError()
   syncView()
 
   const resizeObserver = new ResizeObserver(() => {
