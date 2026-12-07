@@ -5,7 +5,7 @@ import { createServer } from 'node:http'
 import path from 'node:path'
 import { loadConfig } from './config.js'
 import { createSessionManager } from './session.js'
-import { createFeishuClient } from './feishu.js'
+import { createEmailAuth } from './email-auth.js'
 import { createStateStore } from './world-state.js'
 import { createRegionLoader } from './region-data.js'
 import { createGameService } from './game-service.js'
@@ -18,16 +18,19 @@ const session = createSessionManager({
   ttlHours: config.session.ttlHours,
   secure: config.session.secure,
 })
-const feishu = createFeishuClient({ config })
+const emailAuth = createEmailAuth({
+  store,
+  devMode: config.email.devMode,
+})
 const regionLoader = createRegionLoader({
   regionsDir: path.join(config.publicRoot, 'data', 'regions'),
 })
 const gameService = createGameService({
   store,
   regionLoader,
-  adminId: config.feishu.adminId,
+  adminEmails: new Set(config.adminEmails),
 })
-const app = createApp({ config, session, feishu, store, gameService })
+const app = createApp({ config, session, emailAuth, store, gameService })
 
 await store.load()
 
@@ -47,10 +50,13 @@ server.listen(config.port, config.host, () => {
   console.log(`  浏览器地址: http://localhost:${config.port}/`)
   const authLabel = !config.authEnabled
     ? '已关闭（游客模式）'
-    : config.feishu.configured
-      ? '已配置'
-      : '未配置（仅可浏览）'
-  console.log(`  飞书 OAuth: ${authLabel}`)
+    : config.email.devMode
+      ? '邮箱验证码登录（开发模式，验证码输出到控制台）'
+      : '邮箱验证码登录'
+  console.log(`  账号体系:   ${authLabel}`)
+  if (config.authEnabled && config.adminEmails.length === 0) {
+    console.log('  管理员:     未配置（设置 ADMIN_EMAILS 后可重置区域）')
+  }
   console.log(`  状态文件:   ${config.stateFile}`)
   console.log('  停止服务: Ctrl+C')
   console.log('')

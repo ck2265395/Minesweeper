@@ -1,6 +1,6 @@
-// Feishu identity for the browser. The session itself is an HttpOnly signed
-// cookie, so this module only mirrors the public user profile and keeps tabs in
-// sync through BroadcastChannel.
+// Email account identity for the browser. The session itself is an HttpOnly
+// signed cookie, so this module only mirrors the public user profile and keeps
+// tabs in sync through BroadcastChannel.
 
 const CHANNEL_NAME = 'minesweeper-world:auth:v1'
 const listeners = new Set()
@@ -36,12 +36,6 @@ function publishChange() {
   if (channel) channel.postMessage({ type: 'auth-changed' })
 }
 
-function sanitizeReturnTo(value) {
-  const target = String(value || '')
-  if (!target.startsWith('/') || target.startsWith('//')) return '/'
-  return target
-}
-
 async function readJson(path, options = {}) {
   const response = await fetch(path, {
     cache: 'no-store',
@@ -55,6 +49,18 @@ async function readJson(path, options = {}) {
     payload = null
   }
   return { response, payload }
+}
+
+function postJson(path, body) {
+  return readJson(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+function failureOf(payload, response) {
+  return (payload && payload.desc) || `http-${response.status}`
 }
 
 export function getAuth() {
@@ -103,14 +109,42 @@ export async function initAuth() {
   return getAuth()
 }
 
-export function startLogin(returnTo) {
-  const target = sanitizeReturnTo(returnTo || `${window.location.pathname}${window.location.search}`)
-  window.location.assign(`/api/auth/login?returnTo=${encodeURIComponent(target)}`)
+export async function sendCode(email) {
+  const { response, payload } = await postJson('/api/auth/email/code', { email })
+  if (!response.ok || !payload || !payload.data) {
+    return { ok: false, reason: failureOf(payload, response) }
+  }
+  return { ok: true, devCode: payload.data.devCode || null }
+}
+
+function acceptLogin(payload) {
+  const user = payload && payload.data ? payload.data.user || null : null
+  state = { ...state, user, loaded: true }
+  emit()
+  publishChange()
+  return user
+}
+
+export async function registerAccount({ email, code, password, name }) {
+  const { response, payload } = await postJson('/api/auth/email/register', {
+    email,
+    code,
+    password,
+    name,
+  })
+  if (!response.ok) return { ok: false, reason: failureOf(payload, response) }
+  return { ok: true, user: acceptLogin(payload) }
+}
+
+export async function loginWithPassword(email, password) {
+  const { response, payload } = await postJson('/api/auth/email/login', { email, password })
+  if (!response.ok) return { ok: false, reason: failureOf(payload, response) }
+  return { ok: true, user: acceptLogin(payload) }
 }
 
 export async function logout() {
   try {
-    await readJson('/api/auth/logout', { method: 'POST' })
+    await postJson('/api/auth/logout', {})
   } catch (error) {
     // Even if the network call fails, drop the local mirror so no writes start.
   }

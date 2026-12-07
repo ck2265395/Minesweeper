@@ -110,16 +110,71 @@
         <p class="eyebrow">SHARED WORLD</p>
         <h2 id="auth-gate-title">登录后继续</h2>
         <p class="auth-copy">
-          浏览地球、国家与区域不需要登录。挖掘、插旗或连开会修改共享世界，需要用飞书账号登录。
+          浏览地球、国家与区域不需要登录。挖掘、插旗或连开会修改共享世界，请先登录账号。
         </p>
-        <p class="auth-note" id="auth-gate-note" hidden></p>
-        <div class="auth-actions">
-          <button class="button primary" type="button" id="auth-gate-login">飞书登录</button>
-          <button class="button ghost" type="button" id="auth-gate-dismiss">暂不登录</button>
+        <div class="auth-tabs" id="auth-tabs" role="tablist" aria-label="登录或注册">
+          <button type="button" class="auth-tab is-active" data-mode="login" role="tab" aria-selected="true">
+            登录
+          </button>
+          <button type="button" class="auth-tab" data-mode="register" role="tab" aria-selected="false">
+            注册
+          </button>
         </div>
+        <form class="auth-form" id="auth-form" novalidate>
+          <label class="auth-field">
+            <span>邮箱</span>
+            <input
+              id="auth-email"
+              type="email"
+              autocomplete="email"
+              spellcheck="false"
+              placeholder="you@example.com"
+              required
+            />
+          </label>
+          <div class="auth-field" id="auth-code-field" hidden>
+            <span>邮箱验证码</span>
+            <div class="auth-code-row">
+              <input
+                id="auth-code"
+                type="text"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                maxlength="6"
+                placeholder="6 位数字"
+              />
+              <button class="button ghost" type="button" id="auth-send-code">发送验证码</button>
+            </div>
+          </div>
+          <label class="auth-field">
+            <span>密码</span>
+            <input
+              id="auth-password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="至少 8 位"
+              required
+            />
+          </label>
+          <label class="auth-field" id="auth-name-field" hidden>
+            <span>昵称（可选）</span>
+            <input
+              id="auth-name"
+              type="text"
+              autocomplete="nickname"
+              maxlength="24"
+              placeholder="默认取邮箱前缀"
+            />
+          </label>
+          <p class="auth-note" id="auth-gate-note" hidden></p>
+          <div class="auth-actions">
+            <button class="button primary" type="submit" id="auth-submit">登录</button>
+            <button class="button ghost" type="button" id="auth-gate-dismiss">暂不登录</button>
+          </div>
+        </form>
       </div>
     </div>
 
-    <script type="module" src="./js/main.js?v=35"></script>
+    <script type="module" src="./js/main.js?v=36"></script>
   </body>
 </html>

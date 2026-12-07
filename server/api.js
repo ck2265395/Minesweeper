@@ -1,315 +1,233 @@
-// HTTP API for Feishu login, the public world snapshot and authenticated
-// actions. Browsing is public; every mutation requires a valid signed session.
+// JSON API: public world reads, email-code registration, password sign-in,
+// guest play when auth is disabled, and authoritative game actions.
 
 import { publicConfig } from './config.js'
-import { STATE_COOKIE } from './session.js'
 
 const BODY_LIMIT = 16 * 1024
 
 // Identity used while AUTH_ENABLED=false so the shared world stays playable
-// without any Feishu credentials.
-const GUEST_PROFILE = Object.freeze({ openId: 'guest', name: '游客', avatarUrl: '' })
+// without any account.
 const GUEST_SESSION = Object.freeze({
   sid: null,
-  openId: GUEST_PROFILE.openId,
-  name: GUEST_PROFILE.name,
+  openId: 'guest',
+  email: '',
+  name: '游客',
   avatarUrl: '',
   isGuest: true,
 })
 
-function sendJson(res, status, payload, headers = {}) {
-  const body = JSON.stringify(payload)
-  res.writeHead(status, {
+function sendJson(response, status, payload, headers = {}) {
+  response.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Content-Length': Buffer.byteLength(body),
+    'X-Content-Type-Options': 'nosniff',
     ...headers,
   })
-  res.end(body)
+  response.end(JSON.stringify(payload))
 }
 
-function ok(res, data, headers) {
-  sendJson(res, 200, { code: 0, desc: 'ok', data }, headers)
+function ok(response, data, headers) {
+  sendJson(response, 200, { code: 0, desc: 'ok', data }, headers)
 }
 
-function fail(res, status, reason) {
-  sendJson(res, status, { code: status, desc: reason, data: null })
+function fail(response, status, reason) {
+  sendJson(response, status, { code: status, desc: reason, data: null })
 }
 
-function redirect(res, location, cookies = []) {
-  const headers = { Location: location, 'Cache-Control': 'no-store' }
-  if (cookies.length) headers['Set-Cookie'] = cookies
-  res.writeHead(302, headers)
-  res.end()
+async function readJson(request) {
+  let size = 0
+  const chunks = []
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > BODY_LIMIT) {
+      const error = new Error('body-too-large')
+      error.status = 413
+      throw error
+    }
+    chunks.push(chunk)
+  }
+  if (chunks.length === 0) return {}
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch (error) {
+    const invalid = new Error('invalid-json')
+    invalid.status = 400
+    throw invalid
+  }
 }
 
-function withQuery(pathname, key, value) {
-  const url = new URL(pathname, 'http://localhost')
-  url.searchParams.set(key, value)
-  return `${url.pathname}${url.search}`
-}
-
-function readJson(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0
-    const chunks = []
-    req.on('data', (chunk) => {
-      size += chunk.length
-      if (size > BODY_LIMIT) {
-        reject(Object.assign(new Error('payload-too-large'), { status: 413 }))
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => {
-      if (chunks.length === 0) {
-        resolve({})
-        return
-      }
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        resolve(parsed && typeof parsed === 'object' ? parsed : {})
-      } catch (error) {
-        reject(Object.assign(new Error('invalid-json'), { status: 400 }))
-      }
-    })
-    req.on('error', reject)
-  })
-}
-
-function sessionProfile(session) {
-  return { openId: session.openId, name: session.name, avatarUrl: session.avatarUrl }
-}
-
-export function createApiRouter({ config, session, feishu, store, gameService, logger = console }) {
-  function currentSession(req) {
+export function createApiRouter({ config, session, emailAuth, store, gameService, logger = console }) {
+  function currentSession(request) {
     if (!config.authEnabled) return GUEST_SESSION
-    const payload = session.readSession(req.headers.cookie)
+    const payload = session.readSession(request.headers.cookie)
     if (!payload) return null
     if (store.isSessionRevoked(payload.sid)) return null
     return payload
   }
 
-  function currentPlayer(req) {
-    const payload = currentSession(req)
-    if (!payload) return null
-    return store.ensurePlayer(sessionProfile(payload))
+  function currentPlayer(request) {
+    const profile = currentSession(request)
+    if (!profile) return null
+    return store.ensurePlayer(profile)
   }
 
-  async function handleAuthLogin(req, res, url) {
-    if (req.method !== 'GET') {
-      fail(res, 405, 'method-not-allowed')
-      return
+  function sessionProfile(user) {
+    return {
+      openId: user.playerId,
+      email: user.email,
+      name: user.name,
+      avatarUrl: '',
     }
-    const returnTo = url.searchParams.get('returnTo') || '/'
-    if (!config.authEnabled) {
-      redirect(res, withQuery('/', 'authError', 'login-disabled'))
-      return
-    }
-    if (!config.feishu.configured) {
-      redirect(res, withQuery('/', 'authError', 'feishu-not-configured'))
-      return
-    }
-    const state = session.issueState(returnTo)
-    redirect(res, feishu.authorizeUrl(state.token), [state.cookie])
   }
 
-  async function handleAuthCallback(req, res, url) {
-    if (req.method !== 'GET') {
-      fail(res, 405, 'method-not-allowed')
-      return
-    }
-    if (!config.authEnabled) {
-      redirect(res, withQuery('/', 'authError', 'login-disabled'))
-      return
-    }
-    const code = url.searchParams.get('code')
-    const state = url.searchParams.get('state')
-    const stateCookie = session.readCookie(req.headers.cookie, STATE_COOKIE)
-    const verified = session.verifyState(state, stateCookie)
-    if (!code || !verified) {
-      redirect(res, withQuery('/', 'authError', 'invalid-state'))
-      return
-    }
-    let profile
-    try {
-      profile = await feishu.resolveUser(code)
-    } catch (error) {
-      logger.warn('[auth] Feishu code exchange failed:', error.message)
-      redirect(res, withQuery('/', 'authError', 'feishu-oauth-failed'))
-      return
-    }
-    store.upsertPlayer(profile)
+  function completeLogin(response, user) {
+    const profile = sessionProfile(user)
+    const player = store.upsertPlayer(profile)
     const issued = session.issueSession(profile)
-    redirect(res, verified.returnTo, [issued.cookie, session.clearStateCookie()])
+    ok(
+      response,
+      { user: gameService.publicPlayer(player), sessionExpiresAt: issued.expiresAt },
+      { 'Set-Cookie': issued.cookie },
+    )
   }
 
-  async function handleActions(req, res) {
-    if (req.method !== 'POST') {
-      fail(res, 405, 'method-not-allowed')
-      return
-    }
-    const payload = currentSession(req)
-    if (!payload) {
-      fail(res, 401, 'login-required')
-      return
-    }
-    const player = store.ensurePlayer(sessionProfile(payload))
-    let body
-    try {
-      body = await readJson(req)
-    } catch (error) {
-      fail(res, error.status || 400, error.message)
-      return
-    }
+  async function handleConfig(request, response) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    ok(response, publicConfig(config))
+  }
+
+  function handleWorld(request, response) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    ok(response, gameService.getWorld(currentPlayer(request)))
+  }
+
+  async function handleGame(request, response, isoA2, regionId) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    const result = await gameService.getGame({
+      player: currentPlayer(request),
+      isoA2,
+      regionId,
+    })
+    if (!result.ok) return fail(response, result.status || 404, result.reason || 'unknown-region')
+    ok(response, { snapshot: result.snapshot, player: result.player })
+  }
+
+  function handleMe(request, response) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    const profile = currentSession(request)
+    if (!profile) return fail(response, 401, 'login-required')
+    const player = store.ensurePlayer(profile)
+    ok(response, {
+      user: gameService.publicPlayer(player),
+      authEnabled: config.authEnabled,
+      emailDevMode: config.email.devMode,
+    })
+  }
+
+  async function handleCode(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const body = await readJson(request)
+    const result = emailAuth.requestCode(body.email)
+    if (!result.ok) return fail(response, result.status, result.reason)
+    ok(response, { sent: true, devCode: result.devCode || null })
+  }
+
+  async function handleRegister(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const body = await readJson(request)
+    const result = await emailAuth.register({
+      email: body.email,
+      code: body.code,
+      password: body.password,
+      name: body.name,
+    })
+    if (!result.ok) return fail(response, result.status, result.reason)
+    completeLogin(response, result.user)
+  }
+
+  async function handleLogin(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const body = await readJson(request)
+    const result = await emailAuth.login({ email: body.email, password: body.password })
+    if (!result.ok) return fail(response, result.status, result.reason)
+    completeLogin(response, result.user)
+  }
+
+  function handleLogout(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const payload = session.readSession(request.headers.cookie)
+    if (payload && payload.sid) store.revokeSession(payload.sid, payload.exp)
+    ok(response, { loggedOut: true }, { 'Set-Cookie': session.clearSessionCookie() })
+  }
+
+  async function handleAction(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    const body = await readJson(request)
     const result = await gameService.applyAction({
       player,
-      isoA2: String(body.isoA2 || '').toUpperCase(),
-      regionId: String(body.regionId || ''),
-      action: String(body.action || ''),
-      row: Number(body.row),
-      col: Number(body.col),
-      actionId: String(body.actionId || ''),
+      isoA2: body.isoA2,
+      regionId: body.regionId,
+      action: body.action,
+      row: body.row,
+      col: body.col,
+      actionId: body.actionId,
     })
-    if (!result.ok) {
-      fail(res, result.status, result.reason)
-      return
-    }
-    ok(res, result)
+    if (!result.ok) return fail(response, result.status || 409, result.reason || 'rejected')
+    ok(response, {
+      replayed: result.replayed === true,
+      result: result.result,
+      snapshot: result.snapshot,
+      player: result.player || gameService.publicPlayer(player),
+    })
   }
 
-  async function handleAdminReset(req, res) {
-    if (req.method !== 'POST') {
-      fail(res, 405, 'method-not-allowed')
-      return
-    }
-    const payload = currentSession(req)
-    if (!payload) {
-      fail(res, 401, 'login-required')
-      return
-    }
-    const player = store.ensurePlayer(sessionProfile(payload))
-    let body
-    try {
-      body = await readJson(req)
-    } catch (error) {
-      fail(res, error.status || 400, error.message)
-      return
-    }
+  async function handleReset(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    if (!gameService.isAdmin(player)) return fail(response, 403, 'admin-required')
+    const body = await readJson(request)
     const result = await gameService.resetRegion({
       player,
-      isoA2: String(body.isoA2 || '').toUpperCase(),
-      regionId: String(body.regionId || ''),
-      seed: typeof body.seed === 'string' ? body.seed : undefined,
+      isoA2: body.isoA2,
+      regionId: body.regionId,
+      seed: body.seed,
     })
-    if (!result.ok) {
-      fail(res, result.status, result.reason)
-      return
-    }
-    ok(res, result)
+    if (!result.ok) return fail(response, result.status || 400, result.reason || 'reset-failed')
+    ok(response, { snapshot: result.snapshot })
   }
 
-  async function handle(req, res) {
-    const url = new URL(req.url || '/', 'http://localhost')
+  async function handle(request, response) {
+    const url = new URL(request.url || '/', 'http://localhost')
     const pathname = url.pathname
-
     try {
-      if (pathname === '/api/config') {
-        ok(res, publicConfig(config))
-        return
-      }
+      if (pathname === '/api/config') return await handleConfig(request, response)
+      if (pathname === '/api/world') return handleWorld(request, response)
+      if (pathname === '/api/auth/me') return handleMe(request, response)
+      if (pathname === '/api/auth/logout') return handleLogout(request, response)
+      if (pathname === '/api/auth/email/code') return await handleCode(request, response)
+      if (pathname === '/api/auth/email/register') return await handleRegister(request, response)
+      if (pathname === '/api/auth/email/login') return await handleLogin(request, response)
+      if (pathname === '/api/actions') return await handleAction(request, response)
+      if (pathname === '/api/admin/reset') return await handleReset(request, response)
 
-      if (pathname === '/api/auth/login') {
-        await handleAuthLogin(req, res, url)
-        return
-      }
-
-      if (pathname === '/api/auth/callback') {
-        await handleAuthCallback(req, res, url)
-        return
-      }
-
-      if (pathname === '/api/auth/me') {
-        if (req.method !== 'GET') {
-          fail(res, 405, 'method-not-allowed')
-          return
-        }
-        const payload = currentSession(req)
-        if (!payload) {
-          fail(res, 401, 'login-required')
-          return
-        }
-        const player = store.ensurePlayer(sessionProfile(payload))
-        ok(res, {
-          user: gameService.publicPlayer(player),
-          sessionExpiresAt: payload.exp,
-        })
-        return
-      }
-
-      if (pathname === '/api/auth/logout') {
-        if (req.method !== 'POST') {
-          fail(res, 405, 'method-not-allowed')
-          return
-        }
-        const payload = session.readSession(req.headers.cookie)
-        if (payload && payload.sid) {
-          store.revokeSession(payload.sid, payload.exp)
-        }
-        ok(
-          res,
-          { loggedOut: true },
-          { 'Set-Cookie': [session.clearSessionCookie(), session.clearStateCookie()] },
-        )
-        return
-      }
-
-      if (pathname === '/api/world') {
-        if (req.method !== 'GET') {
-          fail(res, 405, 'method-not-allowed')
-          return
-        }
-        const player = currentPlayer(req)
-        ok(res, gameService.getWorld(player))
-        return
-      }
-
-      if (pathname === '/api/actions') {
-        await handleActions(req, res)
-        return
-      }
-
-      if (pathname === '/api/admin/reset') {
-        await handleAdminReset(req, res)
-        return
-      }
-
-      const gameMatch = pathname.match(/^\/api\/game\/([A-Za-z]{2})\/([A-Za-z0-9-]{1,24})$/)
+      const gameMatch = /^\/api\/game\/([^/]+)\/([^/]+)$/.exec(pathname)
       if (gameMatch) {
-        if (req.method !== 'GET') {
-          fail(res, 405, 'method-not-allowed')
-          return
-        }
-        const player = currentPlayer(req)
-        const result = await gameService.getGame({
-          player,
-          isoA2: gameMatch[1].toUpperCase(),
-          regionId: gameMatch[2],
-        })
-        if (!result.ok) {
-          fail(res, result.status, result.reason)
-          return
-        }
-        ok(res, result)
-        return
+        return await handleGame(
+          request,
+          response,
+          decodeURIComponent(gameMatch[1]),
+          decodeURIComponent(gameMatch[2]),
+        )
       }
 
-      fail(res, 404, 'not-found')
+      fail(response, 404, 'not-found')
     } catch (error) {
-      logger.error('[api] unhandled error', error)
-      if (!res.headersSent) fail(res, error.status || 500, error.status ? error.message : 'internal-error')
-      else res.end()
+      const status = Number.isInteger(error.status) ? error.status : 500
+      if (status >= 500) logger.error(error)
+      fail(response, status, status === 500 ? 'internal-error' : error.message)
     }
   }
 

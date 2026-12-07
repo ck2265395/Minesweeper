@@ -10,7 +10,6 @@ const PROJECT_ROOT = path.resolve(CURRENT_DIR, '..')
 const DEFAULT_PORT = 7788
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_TTL_HOURS = 24 * 7
-const DEFAULT_FEISHU_BASE = 'https://open.feishu.cn'
 
 function text(value) {
   return String(value ?? '').trim()
@@ -21,16 +20,19 @@ function readBoolean(value, fallback) {
   return ['1', 'true', 'yes', 'on'].includes(text(value).toLowerCase())
 }
 
+function readEmails(value) {
+  return text(value)
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean)
+}
+
 export function loadConfig(env = process.env) {
   const port = Number(env.PORT) || DEFAULT_PORT
   const host = text(env.HOST) || DEFAULT_HOST
-  const redirectUrl = text(env.OAUTH_REDIRECT_URL) || `http://localhost:${port}/api/auth/callback`
-  const appId = text(env.FEISHU_APP_ID)
-  const appSecret = text(env.FEISHU_APP_SECRET)
-  const adminId = text(env.FEISHU_ADMIN_ID)
   const sessionSecret = text(env.SESSION_SECRET)
   const ttlHours = Number(env.SESSION_TTL_HOURS) || DEFAULT_TTL_HOURS
-  const secure = readBoolean(env.COOKIE_SECURE, redirectUrl.startsWith('https://'))
+  const secure = readBoolean(env.COOKIE_SECURE, false)
   // Global switch: when disabled nobody logs in and every visitor acts as a guest.
   const authEnabled = readBoolean(env.AUTH_ENABLED, true)
   const stateFile =
@@ -42,13 +44,11 @@ export function loadConfig(env = process.env) {
     publicRoot: path.resolve(PROJECT_ROOT, 'public'),
     stateFile,
     authEnabled,
-    feishu: {
-      appId,
-      appSecret,
-      adminId,
-      baseUrl: text(env.FEISHU_AUTH_BASE) || DEFAULT_FEISHU_BASE,
-      redirectUrl,
-      configured: Boolean(appId && appSecret && sessionSecret),
+    adminEmails: readEmails(env.ADMIN_EMAILS),
+    email: {
+      // Until an SMTP provider is wired up the code is logged and returned to
+      // the browser so registration can be tested end to end.
+      devMode: readBoolean(env.EMAIL_DEV_MODE, true),
     },
     session: {
       // An unconfigured deployment can still serve the public map, but sessions
@@ -64,9 +64,8 @@ export function loadConfig(env = process.env) {
 export function publicConfig(config) {
   return {
     authEnabled: config.authEnabled,
-    feishuConfigured: config.feishu.configured,
-    adminConfigured: Boolean(config.feishu.adminId),
+    adminConfigured: config.adminEmails.length > 0,
+    emailDevMode: config.email.devMode,
     sessionSecure: config.session.secure,
-    redirectUrl: config.feishu.redirectUrl,
   }
 }

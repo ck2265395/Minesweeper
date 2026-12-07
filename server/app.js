@@ -26,8 +26,8 @@ function resolveFilePath(publicRoot, requestUrl) {
   return filePath
 }
 
-export function createApp({ config, session, feishu, store, gameService, logger = console }) {
-  const api = createApiRouter({ config, session, feishu, store, gameService, logger })
+export function createApp({ config, session, emailAuth, store, gameService, logger = console }) {
+  const api = createApiRouter({ config, session, emailAuth, store, gameService, logger })
 
   return async function handleRequest(request, response) {
     if ((request.url || '').startsWith('/api/')) {

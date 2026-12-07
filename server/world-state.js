@@ -13,6 +13,7 @@ function emptyState() {
     version: WORLD_STATE_VERSION,
     updatedAt: Date.now(),
     players: {},
+    users: {},
     regions: {},
     sessions: {},
     actions: {},
@@ -23,7 +24,8 @@ function normalizePlayer(profile, at) {
   return {
     openId: profile.openId,
     unionId: profile.unionId || '',
-    name: profile.name || '飞书用户',
+    email: profile.email || '',
+    name: profile.name || '玩家',
     avatarUrl: profile.avatarUrl || '',
     createdAt: at,
     lastLoginAt: at,
@@ -86,6 +88,8 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
         return state
       }
       state = parsed
+      // Files created before email accounts existed simply gain an empty map.
+      state.users = state.users || {}
       prune()
       return state
     } catch (error) {
@@ -149,6 +153,7 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
       return created
     }
     if (profile.unionId) existing.unionId = profile.unionId
+    if (profile.email) existing.email = profile.email
     if (profile.name) existing.name = profile.name
     if (profile.avatarUrl) existing.avatarUrl = profile.avatarUrl
     if (countLogin) existing.lastLoginAt = at
@@ -178,6 +183,16 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     return Boolean(sid && state.sessions[sid])
   }
 
+  function findUser(email) {
+    return state.users[email] || null
+  }
+
+  function saveUser(user) {
+    state.users[user.email] = user
+    touch()
+    return user
+  }
+
   function hasAction(actionId) {
     return Boolean(actionId && state.actions[actionId] !== undefined)
   }
@@ -193,6 +208,8 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     touch,
     upsertPlayer,
     ensurePlayer,
+    findUser,
+    saveUser,
     revokeSession,
     isSessionRevoked,
     hasAction,

@@ -7,7 +7,9 @@ import {
   refreshAuth,
   logout,
   onAuthChange,
-  startLogin,
+  registerAccount,
+  loginWithPassword,
+  sendCode,
 } from './auth.js'
 import { createCamera } from './camera.js'
 import { createCountryView } from './country.js'
@@ -74,8 +76,17 @@ const wheelModeSelect = document.querySelector('#wheel-mode')
 const authBar = document.querySelector('#auth-bar')
 const authGate = document.querySelector('#auth-gate')
 const authGateNote = document.querySelector('#auth-gate-note')
-const authGateLogin = document.querySelector('#auth-gate-login')
 const authGateDismiss = document.querySelector('#auth-gate-dismiss')
+const authTabs = document.querySelector('#auth-tabs')
+const authForm = document.querySelector('#auth-form')
+const authEmail = document.querySelector('#auth-email')
+const authCode = document.querySelector('#auth-code')
+const authCodeField = document.querySelector('#auth-code-field')
+const authSendCode = document.querySelector('#auth-send-code')
+const authPassword = document.querySelector('#auth-password')
+const authName = document.querySelector('#auth-name')
+const authNameField = document.querySelector('#auth-name-field')
+const authSubmit = document.querySelector('#auth-submit')
 
 const camera = createCamera()
 const renderer = createRenderer(boardCanvas, camera)
@@ -101,6 +112,10 @@ let activeFilter = 'all'
 let mapDrag = null
 let toastTimer = 0
 let authState = getAuth()
+let authMode = 'login'
+let codeSecondsLeft = 0
+let codeTimer = 0
+let authPending = false
 let actionPending = false
 const expanded = new Set()
 
@@ -141,54 +156,157 @@ function isAuthDisabled() {
   return Boolean(authState.config && authState.config.authEnabled === false)
 }
 
+function authErrorMessage(code) {
+  const messages = {
+    'invalid-email': '请输入有效的邮箱地址',
+    'invalid-code': '请输入 6 位邮箱验证码',
+    'code-missing': '请先获取邮箱验证码',
+    'code-invalid': '验证码不正确',
+    'code-expired': '验证码已过期，请重新获取',
+    'code-locked': '验证码尝试次数过多，请重新获取',
+    'code-too-frequent': '发送太频繁，请稍后再试',
+    'code-rate-limited': '该邮箱 1 小时内发送次数过多',
+    'email-exists': '该邮箱已注册，请直接登录',
+    'weak-password': '密码长度需为 8 到 72 位',
+    'invalid-credentials': '邮箱或密码错误',
+    'too-many-attempts': '尝试次数过多，请稍后再试',
+  }
+  return messages[code] || '操作未完成，请重试'
+}
+
+function setAuthNote(text, tone = '') {
+  authGateNote.textContent = text || ''
+  authGateNote.hidden = !text
+  authGateNote.classList.toggle('is-error', tone === 'error')
+  authGateNote.classList.toggle('is-success', tone === 'success')
+}
+
+function setAuthMode(mode) {
+  authMode = mode === 'register' ? 'register' : 'login'
+  const isRegister = authMode === 'register'
+  for (const tab of authTabs.querySelectorAll('[data-mode]')) {
+    const active = tab.dataset.mode === authMode
+    tab.classList.toggle('is-active', active)
+    tab.setAttribute('aria-selected', String(active))
+  }
+  authCodeField.hidden = !isRegister
+  authNameField.hidden = !isRegister
+  authSubmit.textContent = isRegister ? '注册并登录' : '登录'
+  authPassword.autocomplete = isRegister ? 'new-password' : 'current-password'
+  setAuthNote('')
+}
+
 function showAuthGate() {
   if (isAuthDisabled()) return
-  const configured = !authState.config || authState.config.feishuConfigured !== false
-  authGateNote.hidden = configured
-  if (!configured) {
-    authGateNote.textContent = '服务器尚未配置飞书 OAuth 环境变量，管理员配置后即可登录。'
-  }
   authGate.hidden = false
-  authGateLogin.focus()
+  setAuthMode('login')
+  authEmail.focus()
 }
 
 function hideAuthGate() {
   authGate.hidden = true
+  setAuthNote('')
 }
 
-function authErrorMessage(code) {
-  if (code === 'login-disabled') return '已关闭飞书登录，游客可直接游玩'
-  if (code === 'feishu-not-configured') return '服务器尚未配置飞书应用，当前只能浏览'
-  if (code === 'invalid-state') return '登录状态校验失败，请重新登录'
-  if (code === 'feishu-oauth-failed') return '飞书授权未完成，请重试'
-  if (code === 'signin-failed') return '登录失败，请稍后重试'
-  return '登录未完成，请重试'
+function stopCodeCooldown() {
+  if (codeTimer) clearInterval(codeTimer)
+  codeTimer = 0
+  codeSecondsLeft = 0
+  authSendCode.disabled = false
+  authSendCode.textContent = '发送验证码'
 }
 
-function consumeAuthError() {
-  const params = new URLSearchParams(window.location.search)
-  const code = params.get('authError')
-  if (!code) return
-  params.delete('authError')
-  const query = params.toString()
-  window.history.replaceState(
-    {},
-    '',
-    `${window.location.pathname}${query ? `?${query}` : ''}`,
-  )
-  showToast(authErrorMessage(code), 5000)
+function startCodeCooldown(seconds = 60) {
+  stopCodeCooldown()
+  codeSecondsLeft = seconds
+  authSendCode.disabled = true
+  authSendCode.textContent = `${codeSecondsLeft} 秒后可重发`
+  codeTimer = setInterval(() => {
+    codeSecondsLeft -= 1
+    if (codeSecondsLeft <= 0) {
+      stopCodeCooldown()
+      return
+    }
+    authSendCode.textContent = `${codeSecondsLeft} 秒后可重发`
+  }, 1000)
 }
 
-function beginLogin() {
-  if (isAuthDisabled()) {
-    showToast('飞书登录已关闭，游客可直接游玩', 3200)
+async function handleSendCode() {
+  const email = authEmail.value.trim()
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    setAuthNote('请输入有效的邮箱地址', 'error')
+    authEmail.focus()
     return
   }
-  if (authState.config && authState.config.feishuConfigured === false) {
-    showToast('服务器未配置飞书登录，当前只能浏览', 4000)
+  authSendCode.disabled = true
+  let result
+  try {
+    result = await sendCode(email)
+  } catch (error) {
+    authSendCode.disabled = false
+    setAuthNote('网络异常，请稍后重试', 'error')
     return
   }
-  startLogin(`${window.location.pathname}${window.location.search}`)
+  if (!result.ok) {
+    authSendCode.disabled = false
+    setAuthNote(authErrorMessage(result.reason), 'error')
+    return
+  }
+  if (result.devCode) {
+    authCode.value = result.devCode
+    setAuthNote(`开发模式验证码：${result.devCode}（已自动填入）`, 'success')
+  } else {
+    setAuthNote('验证码已发送，请查收邮箱', 'success')
+  }
+  startCodeCooldown()
+}
+
+async function handleAuthSubmit(event) {
+  event.preventDefault()
+  if (authPending) return
+  const email = authEmail.value.trim()
+  const password = authPassword.value
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    setAuthNote('请输入有效的邮箱地址', 'error')
+    authEmail.focus()
+    return
+  }
+  if (authMode === 'register' && !/^\d{6}$/.test(authCode.value.trim())) {
+    setAuthNote('请输入 6 位邮箱验证码', 'error')
+    authCode.focus()
+    return
+  }
+  if (password.length < 8) {
+    setAuthNote('密码至少 8 位', 'error')
+    authPassword.focus()
+    return
+  }
+
+  authPending = true
+  authSubmit.disabled = true
+  try {
+    const result =
+      authMode === 'register'
+        ? await registerAccount({
+            email,
+            code: authCode.value.trim(),
+            password,
+            name: authName.value.trim(),
+          })
+        : await loginWithPassword(email, password)
+    if (!result.ok) {
+      setAuthNote(authErrorMessage(result.reason), 'error')
+      return
+    }
+    const registered = authMode === 'register'
+    hideAuthGate()
+    showToast(registered ? '注册成功，已登录' : '登录成功', 2600)
+  } catch (error) {
+    setAuthNote('网络异常，请稍后重试', 'error')
+  } finally {
+    authPending = false
+    authSubmit.disabled = false
+  }
 }
 
 function renderAuthBar() {
@@ -201,8 +319,8 @@ function renderAuthBar() {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'auth-login'
-    button.textContent = '飞书登录'
-    button.addEventListener('click', beginLogin)
+    button.textContent = '登录 / 注册'
+    button.addEventListener('click', showAuthGate)
     authBar.replaceChildren(button)
     return
   }
@@ -220,8 +338,9 @@ function renderAuthBar() {
   }
   const identity = document.createElement('div')
   identity.className = 'auth-identity'
-  identity.append(span('auth-name', user.name || '飞书用户'))
-  identity.append(span('auth-meta', `胜局 ${user.wins || 0} · 揭格 ${user.reveals || 0}`))
+  identity.title = `胜局 ${user.wins || 0} · 揭格 ${user.reveals || 0}`
+  identity.append(span('auth-name', user.name || '玩家'))
+  identity.append(span('auth-meta', user.email || `胜局 ${user.wins || 0} · 揭格 ${user.reveals || 0}`))
   wrap.append(identity)
   if (user.isAdmin) wrap.append(span('auth-badge', '管理员'))
   const logoutButton = document.createElement('button')
@@ -1025,7 +1144,16 @@ document.addEventListener('keydown', (event) => {
   goBack()
 })
 
-authGateLogin.addEventListener('click', beginLogin)
+authTabs.addEventListener('click', (event) => {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  const tab = target.closest('[data-mode]')
+  if (!tab) return
+  setAuthMode(tab.dataset.mode)
+  authEmail.focus()
+})
+authSendCode.addEventListener('click', handleSendCode)
+authForm.addEventListener('submit', handleAuthSubmit)
 authGateDismiss.addEventListener('click', hideAuthGate)
 authGate.addEventListener('click', (event) => {
   if (event.target === authGate) hideAuthGate()
@@ -1093,7 +1221,6 @@ async function boot() {
 
   await store.refreshWorld().catch(() => null)
   await store.restoreLast()
-  consumeAuthError()
   syncView()
 
   const resizeObserver = new ResizeObserver(() => {

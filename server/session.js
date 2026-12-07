@@ -6,9 +6,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 
 export const SESSION_COOKIE = 'ms_session'
-export const STATE_COOKIE = 'ms_oauth_state'
 
-const STATE_TTL_MS = 10 * 60 * 1000
 const MIN_TTL_MS = 60 * 1000
 const MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
@@ -68,12 +66,6 @@ function serializeCookie(name, value, options = {}) {
   return parts.join('; ')
 }
 
-export function sanitizeReturnTo(value) {
-  const target = String(value ?? '').trim()
-  if (!target.startsWith('/') || target.startsWith('//')) return '/'
-  return target
-}
-
 export function createSessionManager({ secret, ttlHours, secure, now = () => Date.now() }) {
   const ttlMs = Math.min(MAX_TTL_MS, Math.max(MIN_TTL_MS, Number(ttlHours) * 60 * 60 * 1000))
 
@@ -84,6 +76,7 @@ export function createSessionManager({ secret, ttlHours, secure, now = () => Dat
     const payload = {
       sid,
       openId: profile.openId,
+      email: profile.email || '',
       name: profile.name || '',
       avatarUrl: profile.avatarUrl || '',
       iat: issuedAt,
@@ -109,43 +102,10 @@ export function createSessionManager({ secret, ttlHours, secure, now = () => Dat
     return serializeCookie(SESSION_COOKIE, '', { maxAge: 0, secure })
   }
 
-  function issueState(returnTo) {
-    const token = encodeToken(
-      {
-        nonce: randomBytes(12).toString('hex'),
-        returnTo: sanitizeReturnTo(returnTo),
-        exp: now() + STATE_TTL_MS,
-      },
-      secret,
-    )
-    return {
-      token,
-      cookie: serializeCookie(STATE_COOKIE, token, {
-        maxAge: STATE_TTL_MS / 1000,
-        expires: now() + STATE_TTL_MS,
-        secure,
-      }),
-    }
-  }
-
-  function verifyState(token, cookieValue) {
-    if (!token || !cookieValue || !safeEqual(token, cookieValue)) return null
-    const payload = decodeToken(token, secret, now())
-    if (!payload || typeof payload.returnTo !== 'string') return null
-    return { returnTo: sanitizeReturnTo(payload.returnTo) }
-  }
-
-  function clearStateCookie() {
-    return serializeCookie(STATE_COOKIE, '', { maxAge: 0, secure })
-  }
-
   return {
     issueSession,
     readSession,
     clearSessionCookie,
-    issueState,
-    verifyState,
-    clearStateCookie,
     readCookie: (header, name) => readCookie(header, name),
     ttlMs,
   }

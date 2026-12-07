@@ -36,9 +36,12 @@ function fail(status, reason) {
   return { ok: false, status, reason }
 }
 
-export function createGameService({ store, regionLoader, adminId, now = () => Date.now() }) {
+export function createGameService({ store, regionLoader, adminEmails, now = () => Date.now() }) {
+  const adminSet = adminEmails instanceof Set ? adminEmails : new Set(adminEmails || [])
+
   function isAdmin(player) {
-    return Boolean(adminId && player && player.openId === adminId)
+    const email = player && player.email ? String(player.email).toLowerCase() : ''
+    return Boolean(email && adminSet.has(email))
   }
 
   function freshGame(regionData, isoA2, regionId, seed) {
@@ -284,6 +287,7 @@ export function createGameService({ store, regionLoader, adminId, now = () => Da
   function publicPlayer(playerRecord) {
     return {
       openId: playerRecord.openId,
+      email: playerRecord.email || '',
       name: playerRecord.name,
       avatarUrl: playerRecord.avatarUrl,
       isAdmin: isAdmin(playerRecord),
