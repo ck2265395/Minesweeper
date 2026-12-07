@@ -39,6 +39,14 @@
           <button type="button" class="filter-button" data-filter="done">已完成</button>
         </div>
 
+        <section class="online-panel" id="online-panel" aria-label="在线玩家">
+          <header class="online-head">
+            <span class="online-title">在线 <strong id="online-count">0</strong></span>
+            <button type="button" class="online-me" id="open-my-profile" hidden>我的信息</button>
+          </header>
+          <div class="online-list" id="online-list"></div>
+        </section>
+
         <div class="country-list" id="country-list" aria-label="国家列表"></div>
 
         <div class="sidebar-foot">
@@ -67,6 +75,11 @@
               <button type="button" data-light="auto">实时</button>
             </div>
             <p class="map-status" id="map-status" role="status" aria-live="polite" hidden></p>
+            <div class="role-banner" id="role-banner" hidden>
+              <span class="role-tag" id="role-tag">观战</span>
+              <span class="role-text" id="role-text"></span>
+              <button type="button" class="button ghost role-takeover" id="role-takeover" hidden>接管操作</button>
+            </div>
             <div class="toast" id="toast" role="status" aria-live="polite"></div>
           </div>
 
@@ -175,6 +188,13 @@
       </div>
     </div>
 
-    <script type="module" src="./js/main.js?v=36"></script>
+    <div class="profile-gate" id="profile-gate" hidden>
+      <div class="profile-card" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+        <button type="button" class="profile-close" id="profile-close" aria-label="关闭">×</button>
+        <div id="profile-body"></div>
+      </div>
+    </div>
+
+    <script type="module" src="./js/main.js?v=38"></script>
   </body>
 </html>

@@ -31,8 +31,11 @@ function normalizePlayer(profile, at) {
     lastLoginAt: at,
     wins: 0,
     reveals: 0,
+    hits: 0,
     flagToggles: 0,
     bestByRegion: {},
+    lastActionByRegion: {},
+    publicProfile: true,
   }
 }
 
@@ -158,9 +161,12 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     if (profile.avatarUrl) existing.avatarUrl = profile.avatarUrl
     if (countLogin) existing.lastLoginAt = at
     existing.bestByRegion = existing.bestByRegion || {}
+    existing.lastActionByRegion = existing.lastActionByRegion || {}
     if (!Number.isFinite(existing.wins)) existing.wins = 0
     if (!Number.isFinite(existing.reveals)) existing.reveals = 0
+    if (!Number.isFinite(existing.hits)) existing.hits = 0
     if (!Number.isFinite(existing.flagToggles)) existing.flagToggles = 0
+    if (typeof existing.publicProfile !== 'boolean') existing.publicProfile = true
     touch()
     return existing
   }

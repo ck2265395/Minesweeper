@@ -9,6 +9,7 @@ import { createEmailAuth } from './email-auth.js'
 import { createStateStore } from './world-state.js'
 import { createRegionLoader } from './region-data.js'
 import { createGameService } from './game-service.js'
+import { createPresenceService } from './presence.js'
 import { createApp } from './app.js'
 
 const config = loadConfig()
@@ -25,12 +26,14 @@ const emailAuth = createEmailAuth({
 const regionLoader = createRegionLoader({
   regionsDir: path.join(config.publicRoot, 'data', 'regions'),
 })
+const presence = createPresenceService()
 const gameService = createGameService({
   store,
   regionLoader,
   adminEmails: new Set(config.adminEmails),
+  presence,
 })
-const app = createApp({ config, session, emailAuth, store, gameService })
+const app = createApp({ config, session, emailAuth, store, gameService, presence })
 
 await store.load()
 

@@ -10,6 +10,7 @@ import { createApp } from '../server/app.js'
 import { loadConfig } from '../server/config.js'
 import { createEmailAuth } from '../server/email-auth.js'
 import { createGameService } from '../server/game-service.js'
+import { createPresenceService } from '../server/presence.js'
 import { SESSION_COOKIE, createSessionManager } from '../server/session.js'
 import { createStateStore } from '../server/world-state.js'
 
@@ -21,22 +22,30 @@ function playerIdFor(email) {
   return `u_${createHash('sha256').update(email).digest('hex').slice(0, 24)}`
 }
 
-function createRegionLoader() {
+function regionData(regionId) {
   const rows = 6
   const cols = 6
   const mask = new Uint8Array(rows * cols).fill(1)
   mask[35] = 0 // bottom-right corner is ocean
-  const data = {
+  return {
     isoA2: REGION.isoA2,
-    regionId: REGION.regionId,
+    regionId,
     grid: { rows, cols, originLng: 0, originLat: 0, cellLng: 1, cellSizeMercator: 1 },
     mask,
     landCells: 35,
     outlines: [],
   }
+}
+
+function createRegionLoader() {
+  const regions = new Map([
+    [REGION.regionId, regionData(REGION.regionId)],
+    ['r2', regionData('r2')],
+  ])
   return {
     async getRegion(isoA2, regionId) {
-      return isoA2 === REGION.isoA2 && regionId === REGION.regionId ? data : null
+      if (isoA2 !== REGION.isoA2) return null
+      return regions.get(regionId) || null
     },
   }
 }
@@ -59,7 +68,13 @@ function rawCookie(response, name) {
   return setCookies(response).find((raw) => raw.startsWith(`${name}=`)) || ''
 }
 
-async function buildApp({ filePath, store, adminEmails = [ADMIN_EMAIL], authEnabled = true }) {
+async function buildApp({
+  filePath,
+  store,
+  adminEmails = [ADMIN_EMAIL],
+  authEnabled = true,
+  presence = createPresenceService(),
+}) {
   const config = loadConfig({
     PORT: '7788',
     HOST: '127.0.0.1',
@@ -75,6 +90,7 @@ async function buildApp({ filePath, store, adminEmails = [ADMIN_EMAIL], authEnab
     store,
     regionLoader: createRegionLoader(),
     adminEmails: new Set(config.adminEmails),
+    presence,
   })
   const app = createApp({
     config,
@@ -82,9 +98,10 @@ async function buildApp({ filePath, store, adminEmails = [ADMIN_EMAIL], authEnab
     emailAuth,
     store,
     gameService,
+    presence,
     logger: silentLogger,
   })
-  return { config, session, emailAuth, gameService, app, store }
+  return { config, session, emailAuth, gameService, presence, app, store }
 }
 
 test('email registration, shared world actions and identity boundaries', async (t) => {
@@ -452,4 +469,277 @@ test('email registration, shared world actions and identity boundaries', async (
     await new Promise((resolve) => server.close(resolve))
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('presence aggregation, region ownership, spectating and profile privacy', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'minesweeper-presence-'))
+  const filePath = path.join(dir, 'world-state.json')
+  const store = createStateStore({ filePath, saveDelayMs: 5, logger: silentLogger })
+  await store.load()
+  const presence = createPresenceService()
+  const { app } = await buildApp({ filePath, store, presence })
+  const server = createServer(app)
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+
+  async function request(pathname, { method = 'GET', cookie, body } = {}) {
+    const headers = {}
+    if (cookie) headers.Cookie = cookie
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    return fetch(`${base}${pathname}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'manual',
+    })
+  }
+
+  async function parse(response) {
+    return response.json()
+  }
+
+  async function register(email, password, name) {
+    const codeResponse = await request('/api/auth/email/code', {
+      method: 'POST',
+      body: { email },
+    })
+    const code = (await parse(codeResponse)).data.devCode
+    const response = await request('/api/auth/email/register', {
+      method: 'POST',
+      body: { email, code, password, name },
+    })
+    return { response, cookie: cookieValue(response, SESSION_COOKIE) }
+  }
+
+  async function act(cookie, body, actionId) {
+    const response = await request('/api/actions', {
+      method: 'POST',
+      cookie,
+      body: { ...body, actionId },
+    })
+    return { response, body: await parse(response) }
+  }
+
+  await t.test('one identity across two tabs stays a single online player', async () => {
+    const enter = await request('/api/regions/enter', {
+      method: 'POST',
+      body: { ...REGION, clientId: 'alice-tab-1' },
+    })
+    assert.equal(enter.status, 401)
+
+    const alice = await register('alice@example.com', 'password123', 'Alice')
+    const enterMine = await request('/api/regions/enter', {
+      method: 'POST',
+      cookie: alice.cookie,
+      body: { ...REGION, clientId: 'alice-tab-1' },
+    })
+    assert.equal(enterMine.status, 200)
+    assert.equal((await parse(enterMine)).data.role, 'operator')
+
+    for (const clientId of ['alice-tab-1', 'alice-tab-2']) {
+      const beat = await request('/api/presence/heartbeat', {
+        method: 'POST',
+        cookie: alice.cookie,
+        body: { ...REGION, clientId },
+      })
+      assert.equal(beat.status, 200)
+    }
+
+    const online = await parse(await request('/api/presence'))
+    assert.equal(online.data.total, 1)
+    assert.equal(online.data.online[0].openId, playerIdFor('alice@example.com'))
+    assert.equal(online.data.online[0].region.isoA2, REGION.isoA2)
+    assert.equal(online.data.online[0].region.role, 'operator')
+    assert.ok(online.data.online[0].score >= 0)
+
+    // Closing one tab must not take the player offline while another lives.
+    const leaveOne = await request('/api/presence/leave', {
+      method: 'POST',
+      cookie: alice.cookie,
+      body: { clientId: 'alice-tab-1' },
+    })
+    assert.equal(leaveOne.status, 200)
+    assert.equal((await parse(await request('/api/presence'))).data.total, 1)
+    assert.equal(presence.operatorOf('ZZ:r1').openId, playerIdFor('alice@example.com'))
+  })
+
+  await t.test('a spectator is read-only and the server rejects its actions', async () => {
+    const bob = await register('bob@example.com', 'password456', 'Bob')
+    const aliceId = playerIdFor('alice@example.com')
+
+    const enterAsBob = await request('/api/regions/enter', {
+      method: 'POST',
+      cookie: bob.cookie,
+      body: { ...REGION, clientId: 'bob-tab-1' },
+    })
+    const enterBody = await parse(enterAsBob)
+    assert.equal(enterAsBob.status, 200)
+    assert.equal(enterBody.data.role, 'spectator')
+    assert.equal(enterBody.data.operator.openId, aliceId)
+
+    const blocked = await act(bob.cookie, { ...REGION, action: 'reveal', row: 0, col: 0 }, 'bob-blocked-0001')
+    assert.equal(blocked.response.status, 403)
+    assert.equal(blocked.body.desc, 'not-operator')
+
+    const aliceCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'alice@example.com', password: 'password123' },
+      }),
+      SESSION_COOKIE,
+    )
+    const allowed = await act(aliceCookie, { ...REGION, action: 'reveal', row: 0, col: 0 }, 'alice-open-0001')
+    assert.equal(allowed.response.status, 200)
+    assert.equal(allowed.body.data.result.ok, true)
+  })
+
+  await t.test('different regions can be operated at the same time', async () => {
+    const bobCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'bob@example.com', password: 'password456' },
+      }),
+      SESSION_COOKIE,
+    )
+    const bobEnter = await request('/api/regions/enter', {
+      method: 'POST',
+      cookie: bobCookie,
+      body: { isoA2: REGION.isoA2, regionId: 'r2', clientId: 'bob-tab-1' },
+    })
+    assert.equal((await parse(bobEnter)).data.role, 'operator')
+
+    const aliceCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'alice@example.com', password: 'password123' },
+      }),
+      SESSION_COOKIE,
+    )
+    const before = await parse(await request(`/api/game/${REGION.isoA2}/${REGION.regionId}`))
+    const snapshot = before.data.snapshot
+    const revealed = new Set(snapshot.revealed)
+    const flagged = new Set(snapshot.flagged)
+    let target = null
+    for (let index = 0; index < snapshot.rows * snapshot.cols; index += 1) {
+      if (revealed.has(index) || flagged.has(index) || index === 35) continue
+      target = { row: Math.floor(index / snapshot.cols), col: index % snapshot.cols }
+      break
+    }
+    assert.ok(target, 'a fresh cell must remain in the first region')
+    const aliceAct = await act(
+      aliceCookie,
+      { ...REGION, action: 'reveal', row: target.row, col: target.col },
+      'alice-open-0002',
+    )
+    const bobAct = await act(
+      bobCookie,
+      { isoA2: REGION.isoA2, regionId: 'r2', action: 'reveal', row: 1, col: 1 },
+      'bob-open-0002',
+    )
+    assert.equal(aliceAct.response.status, 200)
+    assert.equal(bobAct.response.status, 200)
+    assert.equal(presence.operatorOf('ZZ:r1').openId, playerIdFor('alice@example.com'))
+    assert.equal(presence.operatorOf('ZZ:r2').openId, playerIdFor('bob@example.com'))
+  })
+
+  await t.test('leaving releases the region and the next player keeps the progress', async () => {
+    const aliceCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'alice@example.com', password: 'password123' },
+      }),
+      SESSION_COOKIE,
+    )
+    const before = await parse(await request(`/api/game/${REGION.isoA2}/${REGION.regionId}`))
+    assert.ok(before.data.snapshot.revealedCount > 0)
+
+    const leave = await request('/api/presence/leave', {
+      method: 'POST',
+      cookie: aliceCookie,
+      body: { ...REGION, clientId: 'alice-tab-2' },
+    })
+    assert.equal(leave.status, 200)
+    assert.equal(presence.operatorOf('ZZ:r1'), null)
+
+    const bobCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'bob@example.com', password: 'password456' },
+      }),
+      SESSION_COOKIE,
+    )
+    const relay = await request('/api/regions/enter', {
+      method: 'POST',
+      cookie: bobCookie,
+      body: { ...REGION, clientId: 'bob-tab-1' },
+    })
+    const relayBody = await parse(relay)
+    assert.equal(relayBody.data.role, 'operator')
+    assert.equal(relayBody.data.snapshot.revealedCount, before.data.snapshot.revealedCount)
+  })
+
+  await t.test('profile is public by default and can be switched to limited', async () => {
+    const aliceId = playerIdFor('alice@example.com')
+    const aliceCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'alice@example.com', password: 'password123' },
+      }),
+      SESSION_COOKIE,
+    )
+    const bobCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'bob@example.com', password: 'password456' },
+      }),
+      SESSION_COOKIE,
+    )
+
+    const own = await parse(await request(`/api/players/${aliceId}`, { cookie: aliceCookie }))
+    assert.equal(own.data.profile.isMe, true)
+    assert.equal(own.data.profile.limited, false)
+    assert.equal(own.data.profile.email, 'alice@example.com')
+    assert.ok(own.data.profile.regions.length > 0)
+    assert.equal(own.data.profile.regions[0].isoA2, REGION.isoA2)
+
+    const publicView = await parse(await request(`/api/players/${aliceId}`, { cookie: bobCookie }))
+    assert.equal(publicView.data.profile.limited, false)
+    assert.equal(publicView.data.profile.email, '')
+    assert.ok(publicView.data.profile.regions.length > 0)
+
+    const update = await request('/api/settings/privacy', {
+      method: 'POST',
+      cookie: aliceCookie,
+      body: { publicProfile: false },
+    })
+    assert.equal(update.status, 200)
+
+    const limited = await parse(await request(`/api/players/${aliceId}`, { cookie: bobCookie }))
+    assert.equal(limited.data.profile.limited, true)
+    assert.equal(limited.data.profile.publicProfile, false)
+    assert.equal(limited.data.profile.score, own.data.profile.score)
+    assert.equal(limited.data.profile.regions, undefined)
+
+    const stillOwn = await parse(await request(`/api/players/${aliceId}`, { cookie: aliceCookie }))
+    assert.equal(stillOwn.data.profile.limited, false)
+    assert.ok(stillOwn.data.profile.regions.length > 0)
+  })
+
+  await t.test('stale presence expires and frees the region', () => {
+    let clock = 1000
+    const shortLived = createPresenceService({ ttlMs: 1000, now: () => clock })
+    shortLived.enter({ openId: 'p1', clientId: 'tab-1', isoA2: 'ZZ', regionId: 'r9' })
+    shortLived.heartbeat({ openId: 'p1', clientId: 'tab-1', region: { key: 'ZZ:r9', isoA2: 'ZZ', regionId: 'r9' } })
+    assert.equal(shortLived.operatorOf('ZZ:r9').openId, 'p1')
+    assert.equal(shortLived.online().length, 1)
+
+    clock += 1500
+    assert.equal(shortLived.operatorOf('ZZ:r9'), null)
+    assert.equal(shortLived.online().length, 0)
+    assert.equal(shortLived.enter({ openId: 'p2', clientId: 'tab-2', isoA2: 'ZZ', regionId: 'r9' }).role, 'operator')
+  })
+
+  await store.flush()
+  await new Promise((resolve) => server.close(resolve))
+  await rm(dir, { recursive: true, force: true })
 })

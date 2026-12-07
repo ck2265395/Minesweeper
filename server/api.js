@@ -2,8 +2,12 @@
 // guest play when auth is disabled, and authoritative game actions.
 
 import { publicConfig } from './config.js'
+import { regionKeyOf } from './presence.js'
 
 const BODY_LIMIT = 16 * 1024
+const CLIENT_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/
+const ISO_A2_PATTERN = /^[A-Za-z]{2}$/
+const REGION_ID_PATTERN = /^[\w-]{1,64}$/
 
 // Identity used while AUTH_ENABLED=false so the shared world stays playable
 // without any account.
@@ -56,7 +60,25 @@ async function readJson(request) {
   }
 }
 
-export function createApiRouter({ config, session, emailAuth, store, gameService, logger = console }) {
+function readClientId(value) {
+  return typeof value === 'string' && CLIENT_ID_PATTERN.test(value) ? value : null
+}
+
+function readRegion(body) {
+  if (typeof body.isoA2 !== 'string' || typeof body.regionId !== 'string') return null
+  if (!ISO_A2_PATTERN.test(body.isoA2) || !REGION_ID_PATTERN.test(body.regionId)) return null
+  return { isoA2: body.isoA2.toUpperCase(), regionId: body.regionId }
+}
+
+export function createApiRouter({
+  config,
+  session,
+  emailAuth,
+  store,
+  gameService,
+  presence = null,
+  logger = console,
+}) {
   function currentSession(request) {
     if (!config.authEnabled) return GUEST_SESSION
     const payload = session.readSession(request.headers.cookie)
@@ -199,6 +221,96 @@ export function createApiRouter({ config, session, emailAuth, store, gameService
     ok(response, { snapshot: result.snapshot })
   }
 
+  function handlePresence(request, response) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    ok(response, gameService.listOnline(currentPlayer(request)))
+  }
+
+  async function handleHeartbeat(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    if (!presence) return ok(response, { heartbeat: true })
+    const body = await readJson(request)
+    const clientId = readClientId(body.clientId)
+    if (!clientId) return fail(response, 400, 'invalid-client-id')
+    const target = readRegion(body)
+    const region = target ? { ...target, key: regionKeyOf(target.isoA2, target.regionId) } : null
+    presence.heartbeat({ openId: player.openId, clientId, region })
+    ok(response, { heartbeat: true, online: presence.online().length })
+  }
+
+  async function handlePresenceLeave(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    const body = await readJson(request)
+    if (presence) {
+      const target = readRegion(body)
+      presence.leave({
+        openId: player.openId,
+        clientId: readClientId(body.clientId),
+        key: target ? regionKeyOf(target.isoA2, target.regionId) : null,
+      })
+    }
+    ok(response, { left: true })
+  }
+
+  async function handleEnterRegion(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    const body = await readJson(request)
+    const target = readRegion(body)
+    if (!target) return fail(response, 400, 'invalid-region')
+    const result = await gameService.enterRegion({
+      player,
+      isoA2: target.isoA2,
+      regionId: target.regionId,
+      clientId: readClientId(body.clientId),
+    })
+    if (!result.ok) return fail(response, result.status || 400, result.reason || 'enter-failed')
+    ok(response, {
+      role: result.role,
+      operator: result.operator,
+      snapshot: result.snapshot,
+      player: result.player,
+    })
+  }
+
+  async function handleLeaveRegion(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    const body = await readJson(request)
+    if (presence) {
+      const target = readRegion(body)
+      presence.leave({
+        openId: player.openId,
+        clientId: readClientId(body.clientId),
+        key: target ? regionKeyOf(target.isoA2, target.regionId) : null,
+      })
+    }
+    ok(response, { left: true })
+  }
+
+  function handleProfile(request, response, openId) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    const result = gameService.getProfile({ viewer: currentPlayer(request), openId })
+    if (!result.ok) return fail(response, result.status || 404, result.reason || 'unknown-player')
+    ok(response, { profile: result.profile })
+  }
+
+  async function handlePrivacy(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    const body = await readJson(request)
+    const result = gameService.updateSettings({ player, publicProfile: body.publicProfile })
+    if (!result.ok) return fail(response, result.status || 400, result.reason || 'update-failed')
+    ok(response, { player: result.player })
+  }
+
   async function handle(request, response) {
     const url = new URL(request.url || '/', 'http://localhost')
     const pathname = url.pathname
@@ -212,6 +324,15 @@ export function createApiRouter({ config, session, emailAuth, store, gameService
       if (pathname === '/api/auth/email/login') return await handleLogin(request, response)
       if (pathname === '/api/actions') return await handleAction(request, response)
       if (pathname === '/api/admin/reset') return await handleReset(request, response)
+      if (pathname === '/api/presence') return handlePresence(request, response)
+      if (pathname === '/api/presence/heartbeat') return await handleHeartbeat(request, response)
+      if (pathname === '/api/presence/leave') return await handlePresenceLeave(request, response)
+      if (pathname === '/api/regions/enter') return await handleEnterRegion(request, response)
+      if (pathname === '/api/regions/leave') return await handleLeaveRegion(request, response)
+      if (pathname === '/api/settings/privacy') return await handlePrivacy(request, response)
+
+      const playerMatch = /^\/api\/players\/([^/]+)$/.exec(pathname)
+      if (playerMatch) return handleProfile(request, response, decodeURIComponent(playerMatch[1]))
 
       const gameMatch = /^\/api\/game\/([^/]+)\/([^/]+)$/.exec(pathname)
       if (gameMatch) {

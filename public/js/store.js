@@ -114,7 +114,7 @@ function buildSnapshot(payload, region) {
   }
 }
 
-export function createStore({ world }) {
+export function createStore({ world, clientId = '' }) {
   const list = pickCountries(Array.isArray(world.countries) ? world.countries : [])
   const countryByIso = new Map(list.map((country) => [country.isoA2, country]))
   const countryFiles = new Map()
@@ -177,9 +177,11 @@ export function createStore({ world }) {
     let status = record ? record.status : 'idle'
     let revealedCount = record ? Number(record.revealedCount) || 0 : 0
     let bestMs = record && Number.isFinite(record.bestMs) ? record.bestMs : null
+    let operator = record ? record.operator || null : null
     if (key && hasSnapshotFor(isoA2, regionId)) {
       status = current.status
       revealedCount = current.revealedCount
+      operator = current.operator || null
     }
     return {
       isoCode: worldRegion.isoCode,
@@ -191,6 +193,8 @@ export function createStore({ world }) {
       status,
       revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
       bestMs,
+      operator,
+      operatorMine: Boolean(operator && player && operator.openId === player.openId),
       updatedAt: record ? record.updatedAt : null,
     }
   }
@@ -242,8 +246,44 @@ export function createStore({ world }) {
       revealedCount,
       revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
       bestMs: existing.bestMs === undefined ? null : existing.bestMs,
+      operator: payload.operator || null,
       updatedAt: payload.updatedAt,
     }
+  }
+
+  async function postJson(path, payload) {
+    return requestJson(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  }
+
+  function postLeave(isoA2, regionId) {
+    if (!clientId) return
+    const payload = { clientId }
+    if (isoA2 && regionId) {
+      payload.isoA2 = isoA2
+      payload.regionId = regionId
+    }
+    postJson('/api/presence/leave', payload).catch(() => {})
+  }
+
+  function releaseCurrentRegion() {
+    if (view.name !== VIEW.REGION) return
+    postLeave(view.isoA2, view.regionId)
+  }
+
+  function roleOf() {
+    if (view.name !== VIEW.REGION || !current) return null
+    if (!current.operator) return 'operator'
+    const myId = player ? player.openId : null
+    return current.operator.openId === myId ? 'operator' : 'spectator'
+  }
+
+  function operatorOf() {
+    if (!current || !current.operator) return null
+    return { ...current.operator }
   }
 
   async function refreshWorld() {
@@ -266,6 +306,7 @@ export function createStore({ world }) {
   }
 
   function goGlobe() {
+    releaseCurrentRegion()
     view = { name: VIEW.GLOBE, isoA2: null, regionId: null }
     current = null
     currentRegion = null
@@ -279,6 +320,7 @@ export function createStore({ world }) {
     } catch (error) {
       return false
     }
+    releaseCurrentRegion()
     view = { name: VIEW.COUNTRY, isoA2, regionId: null }
     current = null
     currentRegion = null
@@ -297,7 +339,20 @@ export function createStore({ world }) {
     if (!countryFile.regions || !countryFile.regions[regionId]) return false
     view = { name: VIEW.REGION, isoA2, regionId }
     try {
-      await refreshCurrentGame()
+      if (clientId) {
+        try {
+          const data = await postJson('/api/regions/enter', { isoA2, regionId, clientId })
+          if (!data || !data.snapshot) throw new Error('enter-failed')
+          applySnapshot(isoA2, regionId, data.snapshot)
+          if (data.player) player = data.player
+        } catch (error) {
+          // Anonymous visitors can still watch a region through the public read.
+          if (error.status !== 401) throw error
+          await refreshCurrentGame()
+        }
+      } else {
+        await refreshCurrentGame()
+      }
     } catch (error) {
       view = { name: VIEW.COUNTRY, isoA2, regionId: null }
       current = null
@@ -310,6 +365,7 @@ export function createStore({ world }) {
 
   function goBack() {
     if (view.name === VIEW.REGION) {
+      releaseCurrentRegion()
       view = { name: VIEW.COUNTRY, isoA2: view.isoA2, regionId: null }
       current = null
       currentRegion = null
@@ -482,8 +538,42 @@ export function createStore({ world }) {
     getPlayer() {
       return player
     },
+    getRole() {
+      return roleOf()
+    },
+    getOperator() {
+      return operatorOf()
+    },
     refreshWorld,
     refreshCurrentGame,
+    refreshPresence() {
+      return requestJson('/api/presence')
+    },
+    async heartbeat() {
+      if (!clientId) return null
+      const payload = { clientId }
+      if (view.name === VIEW.REGION) {
+        payload.isoA2 = view.isoA2
+        payload.regionId = view.regionId
+      }
+      try {
+        return await postJson('/api/presence/heartbeat', payload)
+      } catch (error) {
+        return null
+      }
+    },
+    leavePresence() {
+      postLeave()
+    },
+    async fetchProfile(openId) {
+      const data = await requestJson(`/api/players/${encodeURIComponent(openId)}`)
+      return data ? data.profile : null
+    },
+    async updatePrivacy(publicProfile) {
+      const data = await postJson('/api/settings/privacy', { publicProfile })
+      if (data && data.player) player = data.player
+      return data ? data.player : null
+    },
     goGlobe,
     goCountry,
     goRegion,

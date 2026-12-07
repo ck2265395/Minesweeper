@@ -36,12 +36,42 @@ function fail(status, reason) {
   return { ok: false, status, reason }
 }
 
-export function createGameService({ store, regionLoader, adminEmails, now = () => Date.now() }) {
+export function createGameService({
+  store,
+  regionLoader,
+  adminEmails,
+  presence = null,
+  now = () => Date.now(),
+}) {
   const adminSet = adminEmails instanceof Set ? adminEmails : new Set(adminEmails || [])
 
   function isAdmin(player) {
     const email = player && player.email ? String(player.email).toLowerCase() : ''
     return Boolean(email && adminSet.has(email))
+  }
+
+  function scoreOf(record) {
+    const wins = Number(record.wins) || 0
+    const reveals = Number(record.reveals) || 0
+    const hits = Number(record.hits) || 0
+    return Math.max(0, wins * 50 + reveals - hits * 5)
+  }
+
+  function rankOf(openId) {
+    const ranked = Object.values(store.state.players).sort((a, b) => scoreOf(b) - scoreOf(a))
+    const index = ranked.findIndex((item) => item.openId === openId)
+    return index < 0 ? null : index + 1
+  }
+
+  function ownerInfo(key) {
+    const owner = presence ? presence.operatorOf(key) : null
+    if (!owner) return null
+    const record = store.state.players[owner.openId]
+    return {
+      openId: owner.openId,
+      name: record ? record.name : '玩家',
+      avatarUrl: record ? record.avatarUrl || '' : '',
+    }
   }
 
   function freshGame(regionData, isoA2, regionId, seed) {
@@ -111,6 +141,7 @@ export function createGameService({ store, regionLoader, adminEmails, now = () =
       endedAt: game.endedAt,
       serverTime: at,
       operators: record ? record.operators || {} : {},
+      operator: ownerInfo(keyOf(isoA2, regionId)),
       updatedAt: record ? record.updatedAt : at,
     }
   }
@@ -159,6 +190,11 @@ export function createGameService({ store, regionLoader, adminEmails, now = () =
       }
     }
 
+    // Occupancy is decided here, never by the browser: a spectator cannot
+    // reveal, flag or chord a region someone else is operating.
+    const owner = presence ? presence.operatorOf(key) : null
+    if (owner && owner.openId !== player.openId) return fail(403, 'not-operator')
+
     const { record: existingRecord, game } = loadGame(key, regionData, isoA2, regionId)
     if (FINISHED.has(game.status)) return fail(409, 'finished')
 
@@ -176,6 +212,11 @@ export function createGameService({ store, regionLoader, adminEmails, now = () =
     }
 
     if (!outcome.ok) return fail(409, outcome.reason || 'rejected')
+
+    if (presence) {
+      presence.claim({ openId: player.openId, key })
+      presence.touch({ openId: player.openId, key })
+    }
 
     const playerRecord = store.ensurePlayer(player)
     const record = existingRecord || {
@@ -205,7 +246,10 @@ export function createGameService({ store, regionLoader, adminEmails, now = () =
     }
 
     if (outcome.gained > 0) playerRecord.reveals = (playerRecord.reveals || 0) + outcome.gained
+    if (outcome.hitMine) playerRecord.hits = (playerRecord.hits || 0) + 1
     if (action === 'flag') playerRecord.flagToggles = (playerRecord.flagToggles || 0) + 1
+    playerRecord.lastActionByRegion = playerRecord.lastActionByRegion || {}
+    playerRecord.lastActionByRegion[key] = at
 
     if (game.status === GAME_STATUS.WON) {
       const elapsed = Math.max(0, (game.endedAt || at) - (game.startedAt || at))
@@ -275,6 +319,7 @@ export function createGameService({ store, regionLoader, adminEmails, now = () =
         revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
         bestMs: Number.isFinite(record.bestMs) ? record.bestMs : null,
         updatedAt: record.updatedAt,
+        operator: ownerInfo(key),
       }
     }
     return {
@@ -282,6 +327,109 @@ export function createGameService({ store, regionLoader, adminEmails, now = () =
       regions,
       player: player ? publicPlayer(player) : null,
     }
+  }
+
+  async function enterRegion({ player, isoA2, regionId, clientId }) {
+    if (!player || !player.openId) return fail(401, 'login-required')
+    const regionData = await regionLoader.getRegion(isoA2, regionId)
+    if (!regionData) return fail(404, 'unknown-region')
+    const key = keyOf(isoA2, regionId)
+    const claim = presence
+      ? presence.enter({ openId: player.openId, clientId, isoA2, regionId })
+      : { role: 'operator' }
+    const { record, game } = loadGame(key, regionData, isoA2, regionId)
+    return {
+      ok: true,
+      role: claim.role,
+      operator: ownerInfo(key),
+      snapshot: displaySnapshot(record, game, regionData, isoA2, regionId, now()),
+      player: publicPlayer(store.ensurePlayer(player)),
+    }
+  }
+
+  function listOnline(viewer) {
+    if (!presence) return { total: 0, online: [] }
+    const online = presence.online().map((entry) => {
+      const record = store.state.players[entry.openId]
+      return {
+        openId: entry.openId,
+        name: record ? record.name : '玩家',
+        avatarUrl: record ? record.avatarUrl || '' : '',
+        isGuest: entry.openId === 'guest',
+        isAdmin: record ? isAdmin(record) : false,
+        isMe: Boolean(viewer && viewer.openId === entry.openId),
+        score: record ? scoreOf(record) : 0,
+        rank: record ? rankOf(entry.openId) : null,
+        region: entry.region ? { ...entry.region, role: entry.role } : null,
+      }
+    })
+    online.sort((a, b) => Number(b.isMe) - Number(a.isMe) || b.score - a.score)
+    return { total: online.length, online }
+  }
+
+  function getProfile({ viewer, openId }) {
+    const target = store.state.players[openId]
+    if (!target) return fail(404, 'unknown-player')
+    const isMe = Boolean(viewer && viewer.openId === openId)
+    const base = {
+      openId: target.openId,
+      name: target.name,
+      avatarUrl: target.avatarUrl || '',
+      isAdmin: isAdmin(target),
+      rank: rankOf(openId),
+      score: scoreOf(target),
+      isMe,
+    }
+    if (!isMe && target.publicProfile === false) {
+      return { ok: true, profile: { ...base, publicProfile: false, limited: true } }
+    }
+
+    const regions = []
+    for (const [key, record] of Object.entries(store.state.regions)) {
+      if (!record || !record.operators) continue
+      let contributions = 0
+      for (const entry of Object.values(record.operators)) {
+        if (entry && entry.playerId === openId) contributions += 1
+      }
+      const lastAt = Number((target.lastActionByRegion || {})[key]) || 0
+      if (contributions === 0 && lastAt === 0) continue
+      const landCells = Number(record.landCells) || 0
+      const revealedCount = Number(record.revealedCount) || 0
+      regions.push({
+        isoA2: record.isoA2,
+        regionId: record.regionId,
+        contributions,
+        status: record.status,
+        landCells,
+        revealedCount,
+        revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
+        lastAt,
+      })
+    }
+    regions.sort((a, b) => b.lastAt - a.lastAt)
+
+    return {
+      ok: true,
+      profile: {
+        ...base,
+        email: isMe ? target.email || '' : '',
+        publicProfile: target.publicProfile !== false,
+        limited: false,
+        wins: target.wins || 0,
+        reveals: target.reveals || 0,
+        hits: target.hits || 0,
+        regions,
+      },
+    }
+  }
+
+  function updateSettings({ player, publicProfile }) {
+    if (!player || !player.openId) return fail(401, 'login-required')
+    if (typeof publicProfile !== 'boolean') return fail(400, 'invalid-settings')
+    const record = store.ensurePlayer(player)
+    record.publicProfile = publicProfile
+    store.touch()
+    return { ok: true, player: publicPlayer(record) }
   }
 
   function publicPlayer(playerRecord) {
@@ -293,10 +441,25 @@ export function createGameService({ store, regionLoader, adminEmails, now = () =
       isAdmin: isAdmin(playerRecord),
       wins: playerRecord.wins || 0,
       reveals: playerRecord.reveals || 0,
+      hits: playerRecord.hits || 0,
       flagToggles: playerRecord.flagToggles || 0,
+      score: scoreOf(playerRecord),
+      rank: rankOf(playerRecord.openId),
+      publicProfile: playerRecord.publicProfile !== false,
       bestByRegion: playerRecord.bestByRegion || {},
     }
   }
 
-  return { getWorld, getGame, applyAction, resetRegion, isAdmin, publicPlayer }
+  return {
+    getWorld,
+    getGame,
+    applyAction,
+    resetRegion,
+    enterRegion,
+    listOnline,
+    getProfile,
+    updateSettings,
+    isAdmin,
+    publicPlayer,
+  }
 }

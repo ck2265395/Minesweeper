@@ -87,6 +87,16 @@ const authPassword = document.querySelector('#auth-password')
 const authName = document.querySelector('#auth-name')
 const authNameField = document.querySelector('#auth-name-field')
 const authSubmit = document.querySelector('#auth-submit')
+const onlineCount = document.querySelector('#online-count')
+const onlineList = document.querySelector('#online-list')
+const openMyProfileButton = document.querySelector('#open-my-profile')
+const roleBanner = document.querySelector('#role-banner')
+const roleTag = document.querySelector('#role-tag')
+const roleText = document.querySelector('#role-text')
+const roleTakeover = document.querySelector('#role-takeover')
+const profileGate = document.querySelector('#profile-gate')
+const profileClose = document.querySelector('#profile-close')
+const profileBody = document.querySelector('#profile-body')
 
 const camera = createCamera()
 const renderer = createRenderer(boardCanvas, camera)
@@ -117,7 +127,30 @@ let codeSecondsLeft = 0
 let codeTimer = 0
 let authPending = false
 let actionPending = false
+let clientId = getClientId()
+let presenceState = { total: 0, online: [] }
+let profileOpenId = ''
 const expanded = new Set()
+
+// Per-tab connection id: several tabs of one account stay one online player.
+function getClientId() {
+  try {
+    const existing = sessionStorage.getItem('minesweeper.clientId')
+    if (existing) return existing
+    const created = createActionId()
+    sessionStorage.setItem('minesweeper.clientId', created)
+    return created
+  } catch (error) {
+    return createActionId()
+  }
+}
+
+function createActionId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
 
 /* ---------- helpers ---------- */
 
@@ -133,6 +166,37 @@ function span(className, text) {
   element.className = className
   if (text !== undefined) element.textContent = text
   return element
+}
+
+function avatarNode(entry, className) {
+  if (entry.avatarUrl) {
+    const image = document.createElement('img')
+    image.className = className
+    image.src = entry.avatarUrl
+    image.alt = ''
+    image.referrerPolicy = 'no-referrer'
+    image.loading = 'lazy'
+    return image
+  }
+  return span(`${className} is-fallback`, (entry.name || '?').slice(0, 1).toUpperCase())
+}
+
+function regionLabelOf(region) {
+  if (!region) return '空闲'
+  const country = store.countries.find((item) => item.isoA2 === region.isoA2)
+  const meta = store.regionsOf(region.isoA2).find((item) => item.regionId === region.regionId)
+  const countryName = country ? country.zhName : region.isoA2
+  const regionName = meta ? meta.nameZh : region.regionId
+  return `${countryName} · ${regionName}`
+}
+
+function formatRelative(at) {
+  if (!at) return ''
+  const delta = Date.now() - Number(at)
+  if (delta < 60 * 1000) return '刚刚'
+  if (delta < 60 * 60 * 1000) return `${Math.floor(delta / 60000)} 分钟前`
+  if (delta < 24 * 60 * 60 * 1000) return `${Math.floor(delta / 3600000)} 小时前`
+  return `${Math.floor(delta / 86400000)} 天前`
 }
 
 function showToast(text, duration = 2200) {
@@ -364,6 +428,7 @@ function applyAuth(next) {
   authState = next
   renderAuthBar()
   syncAdminTools()
+  renderOnlinePanel()
 }
 
 async function handleLogout() {
@@ -381,6 +446,9 @@ async function handleAuthExpired() {
 onAuthChange((next) => {
   applyAuth(next)
   if (!store) return
+  if (next.user) sendHeartbeat()
+  else store.leavePresence()
+  refreshPresence()
   store
     .refreshWorld()
     .then(() => {
@@ -394,6 +462,7 @@ onAuthChange((next) => {
       .then(() => {
         renderBoard()
         renderHud()
+        renderRoleBanner()
       })
       .catch(() => {})
   }
@@ -703,6 +772,320 @@ function renderSidebar() {
   countryList.replaceChildren(fragment)
 }
 
+/* ---------- presence: online panel / role banner ---------- */
+
+function renderOnlinePanel() {
+  onlineCount.textContent = String(presenceState.total || 0)
+  openMyProfileButton.hidden = !authState.user
+
+  if (presenceState.online.length === 0) {
+    const empty = document.createElement('p')
+    empty.className = 'online-empty'
+    empty.textContent = '暂无玩家在线'
+    onlineList.replaceChildren(empty)
+    return
+  }
+
+  const fragment = document.createDocumentFragment()
+  for (const entry of presenceState.online) {
+    const row = document.createElement('div')
+    row.className = 'online-item'
+    if (entry.isMe) row.classList.add('is-me')
+
+    const main = document.createElement('button')
+    main.type = 'button'
+    main.className = 'online-main'
+    main.dataset.open = entry.openId
+    main.append(avatarNode(entry, 'online-avatar'))
+
+    const copy = document.createElement('div')
+    copy.className = 'online-copy'
+    const nameRow = document.createElement('div')
+    nameRow.className = 'online-name-row'
+    nameRow.append(span('online-name', entry.name || '玩家'))
+    if (entry.isMe) nameRow.append(span('online-tag', '我'))
+    if (entry.isAdmin) nameRow.append(span('online-tag is-admin', '管理员'))
+    copy.append(nameRow)
+
+    const meta = document.createElement('div')
+    meta.className = 'online-meta'
+    meta.append(span('online-score', `积分 ${entry.score || 0}`))
+    const place = entry.region
+      ? `${entry.region.role === 'spectator' ? '观战中' : '游玩中'} · ${regionLabelOf(entry.region)}`
+      : '空闲'
+    meta.append(span('online-place', place))
+    copy.append(meta)
+
+    main.append(copy)
+    row.append(main)
+
+    if (entry.region && !entry.isMe) {
+      const watch = document.createElement('button')
+      watch.type = 'button'
+      watch.className = 'online-watch'
+      watch.dataset.watch = entry.openId
+      watch.textContent = '观战'
+      row.append(watch)
+    }
+
+    fragment.append(row)
+  }
+  onlineList.replaceChildren(fragment)
+}
+
+function renderRoleBanner() {
+  const view = store.getView()
+  if (view.name !== VIEW.REGION) {
+    roleBanner.hidden = true
+    return
+  }
+  const operator = store.getOperator()
+  if (store.getRole() !== 'spectator' || !operator) {
+    roleBanner.hidden = true
+    return
+  }
+  const meta = store.getRegionMeta()
+  roleBanner.hidden = false
+  roleTag.textContent = '观战'
+  roleText.textContent = `${operator.name || '其他玩家'} 正在操作${
+    meta ? `「${meta.nameZh}」` : '该区域'
+  }，你当前为只读`
+  roleTakeover.hidden = true
+}
+
+async function refreshPresence() {
+  try {
+    const data = await store.refreshPresence()
+    if (!data) return
+    presenceState = {
+      total: Number(data.total) || 0,
+      online: Array.isArray(data.online) ? data.online : [],
+    }
+    renderOnlinePanel()
+  } catch (error) {
+    // Presence is informative only; keep the last list when the network fails.
+  }
+}
+
+async function sendHeartbeat() {
+  if (!store) return
+  if (!authState.user) {
+    refreshPresence()
+    return
+  }
+  const result = await store.heartbeat()
+  if (result) refreshPresence()
+}
+
+async function pollRegion() {
+  if (!store || store.getView().name !== VIEW.REGION) return
+  const before = store.getRole()
+  try {
+    const updated = await store.refreshCurrentGame()
+    if (!updated) return
+    renderBoard()
+    renderHud()
+    renderRoleBanner()
+    if (before === 'spectator' && store.getRole() === 'operator') {
+      showToast('操作者已离开，你现在可以接力操作', 3200)
+    }
+  } catch (error) {
+    // Keep the current board if this poll fails.
+  }
+}
+
+function sendLeaveBeacon() {
+  if (!store) return
+  const body = JSON.stringify({ clientId })
+  try {
+    if (typeof navigator.sendBeacon === 'function') {
+      navigator.sendBeacon('/api/presence/leave', new Blob([body], { type: 'application/json' }))
+      return
+    }
+  } catch (error) {
+    // Fall back to a normal request below.
+  }
+  store.leavePresence()
+}
+
+function startPresenceTimers() {
+  refreshPresence()
+  sendHeartbeat()
+  setInterval(refreshPresence, 5000)
+  setInterval(sendHeartbeat, 10000)
+  setInterval(pollRegion, 4000)
+  window.addEventListener('pagehide', sendLeaveBeacon)
+}
+
+async function watchPlayer(region) {
+  if (!region) return
+  const view = store.getView()
+  if (
+    view.name === VIEW.REGION &&
+    view.isoA2 === region.isoA2 &&
+    view.regionId === region.regionId
+  ) {
+    renderRoleBanner()
+    return
+  }
+  const entered = await store.goRegion(region.isoA2, region.regionId)
+  if (!entered) {
+    showToast('无法定位该玩家所在区域')
+    return
+  }
+  syncView()
+}
+
+/* ---------- profile modal ---------- */
+
+function closeProfile() {
+  profileOpenId = ''
+  profileGate.hidden = true
+  profileBody.replaceChildren()
+}
+
+async function openProfile(openId) {
+  if (!openId) return
+  profileOpenId = openId
+  profileGate.hidden = false
+  profileBody.replaceChildren(span('profile-loading', '加载中…'))
+  try {
+    const profile = await store.fetchProfile(openId)
+    if (profileOpenId !== openId) return
+    if (!profile) throw new Error('not-found')
+    renderProfile(profile)
+  } catch (error) {
+    if (profileOpenId !== openId) return
+    profileBody.replaceChildren(span('profile-loading', '无法加载该玩家信息'))
+  }
+}
+
+function buildProfileStat(label, value) {
+  const stat = document.createElement('div')
+  stat.className = 'profile-stat'
+  stat.append(span('profile-stat-value', value))
+  stat.append(span('profile-stat-label', label))
+  return stat
+}
+
+function renderProfile(profile) {
+  const isMe = Boolean(profile.isMe)
+  const nodes = []
+
+  const head = document.createElement('div')
+  head.className = 'profile-head'
+  head.append(avatarNode(profile, 'profile-avatar'))
+  const who = document.createElement('div')
+  who.className = 'profile-who'
+  const nameRow = document.createElement('div')
+  nameRow.className = 'profile-name-row'
+  nameRow.append(span('profile-name', profile.name || '玩家'))
+  if (isMe) nameRow.append(span('online-tag', '我'))
+  if (profile.isAdmin) nameRow.append(span('online-tag is-admin', '管理员'))
+  who.append(nameRow)
+  who.append(span('profile-sub', `第 ${profile.rank || '—'} 名 · 积分 ${profile.score || 0}`))
+  if (isMe && profile.email) who.append(span('profile-sub', profile.email))
+  head.append(who)
+  nodes.push(head)
+
+  if (profile.limited) {
+    const note = document.createElement('p')
+    note.className = 'profile-note'
+    note.textContent = '该玩家关闭了公开个人信息页，仅显示基本身份、名次和积分。'
+    nodes.push(note)
+    profileBody.replaceChildren(...nodes)
+    return
+  }
+
+  const regions = Array.isArray(profile.regions) ? profile.regions : []
+  const contributions = regions.reduce(
+    (sum, region) => sum + (Number(region.contributions) || 0),
+    0,
+  )
+  const stats = document.createElement('div')
+  stats.className = 'profile-stats'
+  stats.append(buildProfileStat('名次', profile.rank ? `#${profile.rank}` : '—'))
+  stats.append(buildProfileStat('积分', String(profile.score || 0)))
+  stats.append(buildProfileStat('有效揭格', String(profile.reveals || 0)))
+  stats.append(buildProfileStat('踩雷次数', String(profile.hits || 0)))
+  stats.append(buildProfileStat('参与区域', String(regions.length)))
+  stats.append(buildProfileStat('个人贡献', String(contributions)))
+  nodes.push(stats)
+
+  const regionTitle = document.createElement('h3')
+  regionTitle.className = 'profile-section-title'
+  regionTitle.textContent = '参与区域'
+  nodes.push(regionTitle)
+
+  if (regions.length === 0) {
+    const empty = document.createElement('p')
+    empty.className = 'profile-empty'
+    empty.textContent = '还没有扫雷记录'
+    nodes.push(empty)
+  } else {
+    const list = document.createElement('div')
+    list.className = 'profile-regions'
+    for (const region of regions) {
+      const row = document.createElement('button')
+      row.type = 'button'
+      row.className = 'profile-region'
+      row.dataset.iso = region.isoA2
+      row.dataset.region = region.regionId
+      const copy = document.createElement('span')
+      copy.className = 'profile-region-copy'
+      copy.append(span('profile-region-title', regionLabelOf(region)))
+      copy.append(
+        span(
+          'profile-region-meta',
+          `${region.revealedPct || 0}% 已完成 · 贡献 ${region.contributions || 0}`,
+        ),
+      )
+      row.append(copy)
+      row.append(span('profile-region-time', formatRelative(region.lastAt)))
+      list.append(row)
+    }
+    nodes.push(list)
+  }
+
+  if (isMe) {
+    const setting = document.createElement('label')
+    setting.className = 'profile-setting'
+    const toggle = document.createElement('input')
+    toggle.type = 'checkbox'
+    toggle.checked = profile.publicProfile !== false
+    toggle.addEventListener('change', () => handlePrivacyToggle(toggle))
+    const copy = document.createElement('span')
+    copy.className = 'profile-setting-copy'
+    copy.append(span('profile-setting-title', '公开个人信息页面'))
+    copy.append(
+      span('profile-setting-hint', '关闭后其他玩家只能看到基本身份、名次和积分'),
+    )
+    setting.append(toggle, copy)
+    nodes.push(setting)
+  }
+
+  profileBody.replaceChildren(...nodes)
+}
+
+async function handlePrivacyToggle(toggle) {
+  const desired = toggle.checked
+  toggle.disabled = true
+  let updated = null
+  try {
+    updated = await store.updatePrivacy(desired)
+  } catch (error) {
+    updated = null
+  }
+  toggle.disabled = false
+  if (!updated) {
+    toggle.checked = !desired
+    showToast('设置未保存，请重试')
+    return
+  }
+  toggle.checked = updated.publicProfile !== false
+  showToast(updated.publicProfile === false ? '个人信息页已隐藏' : '个人信息页已公开')
+}
+
 /* ---------- navigation ---------- */
 
 function renderMap() {
@@ -803,6 +1186,8 @@ function syncView() {
   renderBreadcrumb()
   renderHud()
   renderSidebar()
+  renderRoleBanner()
+  renderOnlinePanel()
   renderActiveView()
   if (isRegion) {
     focusBoardOnRegion()
@@ -866,13 +1251,22 @@ function showActionFailure(reason) {
   else if (reason === 'flagged') showToast('该格已插旗')
   else if (reason === 'already-revealed') return
   else if (reason === 'login-required') showAuthGate()
-  else showToast('操作未生效，请重试')
+  else if (reason === 'not-operator') {
+    const operator = store.getOperator()
+    showToast(
+      operator ? `${operator.name || '其他玩家'} 正在操作，你当前为观战只读` : '你当前为观战只读',
+    )
+  } else showToast('操作未生效，请重试')
 }
 
 async function runAction(action, cell) {
   if (actionPending) return
   if (!authState.user) {
     showAuthGate()
+    return
+  }
+  if (store.getRole() === 'spectator') {
+    showActionFailure('not-operator')
     return
   }
   actionPending = true
@@ -1121,6 +1515,36 @@ countryList.addEventListener('click', (event) => {
 
 searchInput.addEventListener('input', renderSidebar)
 
+onlineList.addEventListener('click', (event) => {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  const watch = target.closest('[data-watch]')
+  if (watch) {
+    const entry = presenceState.online.find((item) => item.openId === watch.dataset.watch)
+    if (entry && entry.region) watchPlayer(entry.region)
+    return
+  }
+  const open = target.closest('[data-open]')
+  if (open) openProfile(open.dataset.open)
+})
+
+openMyProfileButton.addEventListener('click', () => {
+  if (authState.user) openProfile(authState.user.openId)
+})
+
+profileClose.addEventListener('click', closeProfile)
+profileGate.addEventListener('click', (event) => {
+  if (event.target === profileGate) closeProfile()
+})
+profileBody.addEventListener('click', (event) => {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  const regionButton = target.closest('[data-region]')
+  if (!regionButton) return
+  closeProfile()
+  goRegion(regionButton.dataset.iso, regionButton.dataset.region)
+})
+
 filterBar.addEventListener('click', (event) => {
   const target = event.target
   if (!(target instanceof HTMLElement)) return
@@ -1137,6 +1561,10 @@ backButton.addEventListener('click', goBack)
 
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return
+  if (!profileGate.hidden) {
+    closeProfile()
+    return
+  }
   if (!authGate.hidden) {
     hideAuthGate()
     return
@@ -1216,12 +1644,13 @@ async function boot() {
     loadJSON('./data/world-outlines.json'),
   ])
 
-  store = createStore({ world })
+  store = createStore({ world, clientId })
   globe.setData({ countries: store.countries, outlines: outlineData.outlines })
 
   await store.refreshWorld().catch(() => null)
   await store.restoreLast()
   syncView()
+  startPresenceTimers()
 
   const resizeObserver = new ResizeObserver(() => {
     renderActiveView()
