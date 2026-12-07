@@ -574,6 +574,11 @@ export function createStore({ world, clientId = '' }) {
       if (data && data.player) player = data.player
       return data ? data.player : null
     },
+    async updateProfile(patch) {
+      const data = await postJson('/api/settings/profile', patch)
+      if (data && data.player) player = data.player
+      return data ? data.player : null
+    },
     goGlobe,
     goCountry,
     goRegion,

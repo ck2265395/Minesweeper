@@ -725,6 +725,72 @@ test('presence aggregation, region ownership, spectating and profile privacy', a
     assert.ok(stillOwn.data.profile.regions.length > 0)
   })
 
+  await t.test('profile editing updates nickname and avatar and survives re-login', async () => {
+    const aliceCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'alice@example.com', password: 'password123' },
+      }),
+      SESSION_COOKIE,
+    )
+    const bobCookie = cookieValue(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'bob@example.com', password: 'password456' },
+      }),
+      SESSION_COOKIE,
+    )
+    const aliceId = playerIdFor('alice@example.com')
+    const avatar = 'data:image/jpeg;base64,/9j/4AAQSkZJRg=='
+
+    const empty = await request('/api/settings/profile', {
+      method: 'POST',
+      cookie: aliceCookie,
+      body: {},
+    })
+    assert.equal(empty.status, 400)
+
+    const badName = await request('/api/settings/profile', {
+      method: 'POST',
+      cookie: aliceCookie,
+      body: { name: '   ' },
+    })
+    assert.equal(badName.status, 400)
+    assert.equal((await parse(badName)).desc, 'invalid-name')
+
+    const badAvatar = await request('/api/settings/profile', {
+      method: 'POST',
+      cookie: aliceCookie,
+      body: { name: 'Alice', avatarUrl: 'https://example.com/x.png' },
+    })
+    assert.equal(badAvatar.status, 400)
+    assert.equal((await parse(badAvatar)).desc, 'invalid-avatar')
+
+    const saved = await request('/api/settings/profile', {
+      method: 'POST',
+      cookie: aliceCookie,
+      body: { name: 'Alice 新名字', avatarUrl: avatar },
+    })
+    assert.equal(saved.status, 200)
+    const savedPlayer = (await parse(saved)).data.player
+    assert.equal(savedPlayer.name, 'Alice 新名字')
+    assert.equal(savedPlayer.avatarUrl, avatar)
+
+    const seen = await parse(await request(`/api/players/${aliceId}`, { cookie: bobCookie }))
+    assert.equal(seen.data.profile.name, 'Alice 新名字')
+    assert.equal(seen.data.profile.avatarUrl, avatar)
+
+    // Re-login replays the account name, so the edited name must persist there too.
+    const relogin = await parse(
+      await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: 'alice@example.com', password: 'password123' },
+      }),
+    )
+    assert.equal(relogin.data.user.name, 'Alice 新名字')
+    assert.equal(relogin.data.user.avatarUrl, avatar)
+  })
+
   await t.test('stale presence expires and frees the region', () => {
     let clock = 1000
     const shortLived = createPresenceService({ ttlMs: 1000, now: () => clock })

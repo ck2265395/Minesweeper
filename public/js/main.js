@@ -181,6 +181,46 @@ function avatarNode(entry, className) {
   return span(`${className} is-fallback`, (entry.name || '?').slice(0, 1).toUpperCase())
 }
 
+const AVATAR_SIZE = 160
+const AVATAR_INPUT_MAX_BYTES = 5 * 1024 * 1024
+const AVATAR_TYPES = /^image\/(?:png|jpeg|webp)$/
+
+// Crop the chosen image to a square and compress it in the browser so the
+// server only stores a small data URL (no upload directory needed).
+function readAvatarFile(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || !AVATAR_TYPES.test(file.type || '')) {
+      reject(new Error('invalid-type'))
+      return
+    }
+    if (file.size > AVATAR_INPUT_MAX_BYTES) {
+      reject(new Error('too-large'))
+      return
+    }
+    const objectUrl = URL.createObjectURL(file)
+    const image = new Image()
+    image.onload = () => {
+      URL.revokeObjectURL(objectUrl)
+      const canvas = document.createElement('canvas')
+      canvas.width = AVATAR_SIZE
+      canvas.height = AVATAR_SIZE
+      const context = canvas.getContext('2d')
+      const side = Math.min(image.width, image.height)
+      const sx = (image.width - side) / 2
+      const sy = (image.height - side) / 2
+      context.drawImage(image, sx, sy, side, side, 0, 0, AVATAR_SIZE, AVATAR_SIZE)
+      // Keep the alpha channel: transparent logos would otherwise turn black
+      // when flattened into JPEG.
+      resolve(canvas.toDataURL('image/png'))
+    }
+    image.onerror = () => {
+      URL.revokeObjectURL(objectUrl)
+      reject(new Error('decode-failed'))
+    }
+    image.src = objectUrl
+  })
+}
+
 function regionLabelOf(region) {
   if (!region) return '空闲'
   const country = store.countries.find((item) => item.isoA2 === region.isoA2)
@@ -968,6 +1008,92 @@ function buildProfileStat(label, value) {
   return stat
 }
 
+function buildProfileEditor(profile) {
+  const draft = { name: profile.name || '', avatarUrl: profile.avatarUrl || '' }
+  const editor = document.createElement('div')
+  editor.className = 'profile-editor'
+
+  const avatarBox = document.createElement('div')
+  avatarBox.className = 'profile-editor-avatar'
+  avatarBox.append(avatarNode({ ...profile, avatarUrl: draft.avatarUrl }, 'profile-avatar'))
+
+  const avatarPick = document.createElement('label')
+  avatarPick.className = 'profile-avatar-pick'
+  avatarPick.textContent = '更换头像'
+  const fileInput = document.createElement('input')
+  fileInput.type = 'file'
+  fileInput.accept = 'image/png,image/jpeg,image/webp'
+  fileInput.hidden = true
+  avatarPick.append(fileInput)
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files && fileInput.files[0]
+    fileInput.value = ''
+    if (!file) return
+    try {
+      draft.avatarUrl = await readAvatarFile(file)
+      avatarBox.replaceChildren(
+        avatarNode({ name: draft.name, avatarUrl: draft.avatarUrl }, 'profile-avatar'),
+      )
+    } catch (error) {
+      showToast(error && error.message === 'too-large' ? '图片不能超过 5MB' : '头像处理失败，请换一张图片')
+    }
+  })
+
+  const picture = document.createElement('div')
+  picture.className = 'profile-editor-picture'
+  picture.append(avatarBox, avatarPick)
+
+  const nameField = document.createElement('label')
+  nameField.className = 'profile-editor-field'
+  nameField.append(span('profile-editor-label', '昵称'))
+  const nameInput = document.createElement('input')
+  nameInput.type = 'text'
+  nameInput.className = 'profile-editor-input'
+  nameInput.maxLength = 24
+  nameInput.placeholder = '1-24 个字符'
+  nameInput.value = draft.name
+  nameInput.addEventListener('input', () => {
+    draft.name = nameInput.value
+  })
+  nameField.append(nameInput)
+
+  const save = document.createElement('button')
+  save.type = 'button'
+  save.className = 'button primary profile-editor-save'
+  save.textContent = '保存修改'
+  save.addEventListener('click', () => handleProfileSave(draft, save))
+
+  const hint = document.createElement('p')
+  hint.className = 'profile-editor-hint'
+  hint.textContent = '头像支持 JPG / PNG / WebP，保存时自动裁剪为方形。'
+
+  editor.append(picture, nameField, save, hint)
+  return editor
+}
+
+async function handleProfileSave(draft, button) {
+  const name = draft.name.trim()
+  if (!name) {
+    showToast('昵称不能为空')
+    return
+  }
+  button.disabled = true
+  button.textContent = '保存中…'
+  try {
+    const updated = await store.updateProfile({ name, avatarUrl: draft.avatarUrl })
+    if (!updated) throw new Error('save-failed')
+    await refreshAuth()
+    await refreshPresence()
+    showToast('资料已保存')
+    await openProfile(updated.openId)
+  } catch (error) {
+    showToast('保存失败，请重试')
+  } finally {
+    button.disabled = false
+    button.textContent = '保存修改'
+  }
+}
+
 function renderProfile(profile) {
   const isMe = Boolean(profile.isMe)
   const nodes = []
@@ -987,6 +1113,8 @@ function renderProfile(profile) {
   if (isMe && profile.email) who.append(span('profile-sub', profile.email))
   head.append(who)
   nodes.push(head)
+
+  if (isMe) nodes.push(buildProfileEditor(profile))
 
   if (profile.limited) {
     const note = document.createElement('p')

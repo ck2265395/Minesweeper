@@ -199,6 +199,16 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     return user
   }
 
+  // Editing the display name must also update the account record; otherwise the
+  // next sign-in would restore the registration-time name from users[email].
+  function updateUser(email, patch) {
+    const user = state.users[email]
+    if (!user) return null
+    if (patch && typeof patch.name === 'string') user.name = patch.name
+    touch()
+    return user
+  }
+
   function hasAction(actionId) {
     return Boolean(actionId && state.actions[actionId] !== undefined)
   }
@@ -216,6 +226,7 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     ensurePlayer,
     findUser,
     saveUser,
+    updateUser,
     revokeSession,
     isSessionRevoked,
     hasAction,

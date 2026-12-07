@@ -17,6 +17,9 @@ import { defaultMineCount, defaultSeed } from './region-data.js'
 const ACTIONS = new Set(['reveal', 'flag', 'chord'])
 const ACTION_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/
 const SEED_PATTERN = /^[\w .:-]{1,64}$/
+const NAME_MAX_LENGTH = 24
+const AVATAR_DATA_URL = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/
+const AVATAR_MAX_LENGTH = 200 * 1024
 const FINISHED = new Set([GAME_STATUS.WON, GAME_STATUS.LOST])
 
 function keyOf(isoA2, regionId) {
@@ -432,6 +435,40 @@ export function createGameService({
     return { ok: true, player: publicPlayer(record) }
   }
 
+  // Nickname and avatar are the only editable identity fields. The avatar is a
+  // small data URL produced by the browser (already cropped and compressed), so
+  // no upload directory or multipart parsing is needed.
+  function updateProfile({ player, name, avatarUrl }) {
+    if (!player || !player.openId) return fail(401, 'login-required')
+    if (name === undefined && avatarUrl === undefined) return fail(400, 'invalid-profile')
+
+    let nextName = null
+    if (name !== undefined) {
+      if (typeof name !== 'string') return fail(400, 'invalid-name')
+      const trimmed = name.trim()
+      if (!trimmed || trimmed.length > NAME_MAX_LENGTH) return fail(400, 'invalid-name')
+      nextName = trimmed
+    }
+
+    let nextAvatar = null
+    if (avatarUrl !== undefined) {
+      if (typeof avatarUrl !== 'string') return fail(400, 'invalid-avatar')
+      if (avatarUrl !== '' && (!AVATAR_DATA_URL.test(avatarUrl) || avatarUrl.length > AVATAR_MAX_LENGTH)) {
+        return fail(400, 'invalid-avatar')
+      }
+      nextAvatar = avatarUrl
+    }
+
+    const record = store.ensurePlayer(player)
+    if (nextName !== null) {
+      record.name = nextName
+      if (record.email) store.updateUser(record.email, { name: nextName })
+    }
+    if (nextAvatar !== null) record.avatarUrl = nextAvatar
+    store.touch()
+    return { ok: true, player: publicPlayer(record) }
+  }
+
   function publicPlayer(playerRecord) {
     return {
       openId: playerRecord.openId,
@@ -459,6 +496,7 @@ export function createGameService({
     listOnline,
     getProfile,
     updateSettings,
+    updateProfile,
     isAdmin,
     publicPlayer,
   }

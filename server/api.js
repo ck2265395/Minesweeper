@@ -5,6 +5,8 @@ import { publicConfig } from './config.js'
 import { regionKeyOf } from './presence.js'
 
 const BODY_LIMIT = 16 * 1024
+// Profile edits carry a small base64 avatar, so this route needs a larger cap.
+const PROFILE_BODY_LIMIT = 220 * 1024
 const CLIENT_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/
 const ISO_A2_PATTERN = /^[A-Za-z]{2}$/
 const REGION_ID_PATTERN = /^[\w-]{1,64}$/
@@ -38,12 +40,12 @@ function fail(response, status, reason) {
   sendJson(response, status, { code: status, desc: reason, data: null })
 }
 
-async function readJson(request) {
+async function readJson(request, limit = BODY_LIMIT) {
   let size = 0
   const chunks = []
   for await (const chunk of request) {
     size += chunk.length
-    if (size > BODY_LIMIT) {
+    if (size > limit) {
       const error = new Error('body-too-large')
       error.status = 413
       throw error
@@ -311,6 +313,20 @@ export function createApiRouter({
     ok(response, { player: result.player })
   }
 
+  async function handleProfileUpdate(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    const body = await readJson(request, PROFILE_BODY_LIMIT)
+    const result = gameService.updateProfile({
+      player,
+      name: body.name,
+      avatarUrl: body.avatarUrl,
+    })
+    if (!result.ok) return fail(response, result.status || 400, result.reason || 'update-failed')
+    ok(response, { player: result.player })
+  }
+
   async function handle(request, response) {
     const url = new URL(request.url || '/', 'http://localhost')
     const pathname = url.pathname
@@ -330,6 +346,7 @@ export function createApiRouter({
       if (pathname === '/api/regions/enter') return await handleEnterRegion(request, response)
       if (pathname === '/api/regions/leave') return await handleLeaveRegion(request, response)
       if (pathname === '/api/settings/privacy') return await handlePrivacy(request, response)
+      if (pathname === '/api/settings/profile') return await handleProfileUpdate(request, response)
 
       const playerMatch = /^\/api\/players\/([^/]+)$/.exec(pathname)
       if (playerMatch) return handleProfile(request, response, decodeURIComponent(playerMatch[1]))
