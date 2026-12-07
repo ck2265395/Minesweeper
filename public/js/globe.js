@@ -1,4 +1,7 @@
 // Orthographic globe overview: rotates, hides the back hemisphere, and hit-tests pins.
+// Surface colour comes from an equirectangular day texture plus a night-lights
+// texture, sampled per screen pixel through the same orthographic projection.
+// Natural Earth outlines are only used for political borders and fallbacks.
 
 const DEG = Math.PI / 180
 const HORIZON = 0.02
@@ -9,22 +12,32 @@ const PIN_RADIUS = 18
 const INITIAL_LONGITUDE = 104
 const INITIAL_LATITUDE = 32
 const FLAG_DIR = 'data/flags/'
+const TEXTURE_DIR = 'data/textures/'
+const BUFFER_LIMIT = 720
+
+const LIGHT_MODE = Object.freeze({ DAY: 'day', NIGHT: 'night', AUTO: 'auto' })
 
 const PALETTE = Object.freeze({
-  space: '#f2f6fc',
+  spaceTop: '#0b1424',
+  spaceBottom: '#03050a',
+  globeEdge: 'rgba(116, 174, 255, 0.45)',
   oceanInner: '#ffffff',
   oceanOuter: '#c9dcf1',
-  globeEdge: 'rgba(59, 96, 148, 0.35)',
   land: '#dfe9f4',
-  landStroke: 'rgba(74, 108, 152, 0.75)',
-  pin: '#2f5d92',
-  pinPlayable: '#2563eb',
-  pinLabel: '#101828',
-  shadow: 'rgba(30, 52, 86, 0.18)',
+  landStroke: 'rgba(210, 230, 255, 0.34)',
+  pin: '#4b8edd',
+  pinPlayable: '#5aa7ff',
+  pinLabel: '#0b1526',
+  shadow: 'rgba(0, 0, 0, 0.55)',
 })
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
+}
+
+function smoothstep(edge0, edge1, value) {
+  const t = clamp((value - edge0) / (edge1 - edge0), 0, 1)
+  return t * t * (3 - 2 * t)
 }
 
 function projectToSphere(lng, lat) {
@@ -61,19 +74,84 @@ function interpolateHorizon(start, end) {
   return { x: x / length, y: y / length, z: HORIZON }
 }
 
+// Approximate subsolar point so the terminator follows real geography.
+function subsolarPoint(date) {
+  const utcHours = date.getUTCHours() + date.getUTCMinutes() / 60
+  let lng = 180 - utcHours * 15
+  if (lng > 180) lng -= 360
+  if (lng < -180) lng += 360
+  const start = Date.UTC(date.getUTCFullYear(), 0, 1)
+  const dayOfYear = (date.getTime() - start) / 86400000
+  const lat = -23.44 * Math.cos((2 * Math.PI * (dayOfYear + 10)) / 365.24)
+  return { lng, lat }
+}
+
+function readTexture(image) {
+  const source = document.createElement('canvas')
+  source.width = image.naturalWidth
+  source.height = image.naturalHeight
+  const sourceContext = source.getContext('2d', { willReadFrequently: true })
+  sourceContext.drawImage(image, 0, 0)
+  return {
+    data: sourceContext.getImageData(0, 0, source.width, source.height).data,
+    width: source.width,
+    height: source.height,
+  }
+}
+
 export function createGlobe(canvas, options = {}) {
   const context = canvas.getContext('2d')
   const onFlagLoad = typeof options.onFlagLoad === 'function' ? options.onFlagLoad : null
+  const onTextureChange =
+    typeof options.onTextureChange === 'function' ? options.onTextureChange : null
   const flagCache = new Map()
+  const textures = { day: null, night: null, dayFailed: false, nightFailed: false }
+  const sphereCanvas = document.createElement('canvas')
+  const sphereContext = sphereCanvas.getContext('2d')
+  let sphereImage = null
   let flagTimer = 0
   let countries = []
   let outlines = {}
   let lambda = -INITIAL_LONGITUDE * DEG
   let phi = INITIAL_LATITUDE * DEG
   let zoom = 1
+  let lightMode = LIGHT_MODE.NIGHT
   let metric = { width: 0, height: 0, cx: 0, cy: 0, radius: 0, dpr: 1 }
   let pins = []
   let lastHover = null
+
+  function loadTexture(name, file) {
+    const image = new Image()
+    image.decoding = 'async'
+    image.onload = () => {
+      try {
+        textures[name] = readTexture(image)
+      } catch (error) {
+        textures[name] = null
+        textures[`${name}Failed`] = true
+      }
+      if (onTextureChange) onTextureChange(getTextureState())
+    }
+    image.onerror = () => {
+      textures[`${name}Failed`] = true
+      if (onTextureChange) onTextureChange(getTextureState())
+    }
+    image.src = `${TEXTURE_DIR}${file}`
+  }
+
+  loadTexture('day', 'day.jpg')
+  loadTexture('night', 'night.png')
+
+  function getTextureState() {
+    return {
+      day: textures.day ? 'ready' : textures.dayFailed ? 'failed' : 'loading',
+      night: textures.night ? 'ready' : textures.nightFailed ? 'failed' : 'loading',
+    }
+  }
+
+  function textureReady() {
+    return Boolean(textures.day)
+  }
 
   function measure() {
     const parent = canvas.parentElement
@@ -155,7 +233,169 @@ export function createGlobe(canvas, options = {}) {
     }
   }
 
-  function drawOcean() {
+  function drawSpace() {
+    const { width, height, cx, cy, radius } = metric
+    const backdrop = context.createRadialGradient(cx, cy, radius * 0.4, cx, cy, Math.max(width, height) * 0.85)
+    backdrop.addColorStop(0, PALETTE.spaceTop)
+    backdrop.addColorStop(1, PALETTE.spaceBottom)
+    context.fillStyle = backdrop
+    context.fillRect(0, 0, width, height)
+
+    const shadow = context.createRadialGradient(
+      cx + radius * 0.3,
+      cy + radius * 0.4,
+      radius * 0.2,
+      cx,
+      cy,
+      radius * 1.25,
+    )
+    shadow.addColorStop(0, PALETTE.shadow)
+    shadow.addColorStop(1, 'rgba(0, 0, 0, 0)')
+    context.beginPath()
+    context.arc(cx, cy, radius * 1.12, 0, Math.PI * 2)
+    context.fillStyle = shadow
+    context.fill()
+  }
+
+  function drawAtmosphere() {
+    const { cx, cy, radius } = metric
+    const glow = context.createRadialGradient(
+      cx,
+      cy,
+      radius * 0.92,
+      cx,
+      cy,
+      radius * 1.16,
+    )
+    glow.addColorStop(0, 'rgba(86, 156, 255, 0)')
+    glow.addColorStop(0.45, 'rgba(86, 156, 255, 0.28)')
+    glow.addColorStop(1, 'rgba(36, 90, 200, 0)')
+    context.beginPath()
+    context.arc(cx, cy, radius * 1.16, 0, Math.PI * 2)
+    context.fillStyle = glow
+    context.fill()
+
+    context.beginPath()
+    context.arc(cx, cy, radius, 0, Math.PI * 2)
+    context.strokeStyle = PALETTE.globeEdge
+    context.lineWidth = 1.2
+    context.stroke()
+  }
+
+  // Per-pixel inverse orthographic projection: screen -> globe -> lat/lng ->
+  // texture. Day and night textures share this mapping, so lights stay aligned.
+  function drawTexturedSphere() {
+    if (!textureReady()) return false
+    const { cx, cy, radius } = metric
+    const size = Math.max(64, Math.min(Math.round(radius * 2), BUFFER_LIMIT))
+    if (sphereCanvas.width !== size || sphereCanvas.height !== size) {
+      sphereCanvas.width = size
+      sphereCanvas.height = size
+      sphereImage = sphereContext.createImageData(size, size)
+    }
+    if (!sphereImage) sphereImage = sphereContext.createImageData(size, size)
+
+    const pixels = sphereImage.data
+    const half = size / 2
+    const cosLambda = Math.cos(lambda)
+    const sinLambda = Math.sin(lambda)
+    const cosPhi = Math.cos(phi)
+    const sinPhi = Math.sin(phi)
+    const day = textures.day
+    const night = textures.night
+    const dayData = day ? day.data : null
+    const nightData = night ? night.data : null
+    const dayWidth = day ? day.width : 0
+    const dayHeight = day ? day.height : 0
+    const nightWidth = night ? night.width : 0
+    const nightHeight = night ? night.height : 0
+    const sun = subsolarPoint(new Date())
+    const sunPoint = projectToSphere(sun.lng, sun.lat)
+    const fixedLight =
+      lightMode === LIGHT_MODE.DAY ? 1 : lightMode === LIGHT_MODE.NIGHT ? 0 : -1
+
+    for (let py = 0; py < size; py += 1) {
+      const ny = (half - (py + 0.5)) / half
+      for (let px = 0; px < size; px += 1) {
+        const nx = (px + 0.5 - half) / half
+        const r2 = nx * nx + ny * ny
+        const offset = (py * size + px) * 4
+        if (r2 >= 1) {
+          pixels[offset + 3] = 0
+          continue
+        }
+        const nz = Math.sqrt(1 - r2)
+        // Inverse of transformPoint: rotate phi back, then lambda back.
+        const y = ny * cosPhi + nz * sinPhi
+        const z1 = -ny * sinPhi + nz * cosPhi
+        const x = nx * cosLambda - z1 * sinLambda
+        const z = nx * sinLambda + z1 * cosLambda
+        const lat = Math.asin(clamp(y, -1, 1))
+        const lng = Math.atan2(x, z)
+
+        let u = (lng / DEG + 180) / 360
+        if (u >= 1) u -= 1
+        if (u < 0) u += 1
+        const v = clamp(90 - lat / DEG, 0, 179.999) / 180
+
+        let dr = 12
+        let dg = 22
+        let db = 38
+        if (dayData) {
+          const tx = Math.min(dayWidth - 1, Math.floor(u * dayWidth))
+          const ty = Math.min(dayHeight - 1, Math.floor(v * dayHeight))
+          const index = (ty * dayWidth + tx) * 4
+          dr = dayData[index]
+          dg = dayData[index + 1]
+          db = dayData[index + 2]
+        }
+
+        const cosSun = x * sunPoint.x + y * sunPoint.y + z * sunPoint.z
+        const illumination =
+          fixedLight >= 0 ? fixedLight : smoothstep(-0.16, 0.28, cosSun)
+        const limb = 0.74 + 0.26 * nz
+        const dayShade = (0.075 + 0.925 * illumination) * limb
+        const darkAmbient = (1 - illumination) * 0.05
+
+        let red = dr * (dayShade + darkAmbient * 0.4) + 5
+        let green = dg * (dayShade + darkAmbient * 0.5) + 8
+        let blue = db * (dayShade + darkAmbient * 0.8) + 16
+
+        if (nightData) {
+          const tx = Math.min(nightWidth - 1, Math.floor(u * nightWidth))
+          const ty = Math.min(nightHeight - 1, Math.floor(v * nightHeight))
+          const index = (ty * nightWidth + tx) * 4
+          const glow = 0.28 + 1.55 * (1 - illumination)
+          red += nightData[index] * glow
+          green += nightData[index + 1] * glow * 0.92
+          blue += nightData[index + 2] * glow * 0.8
+        }
+
+        if (fixedLight < 0 && illumination > 0.01 && illumination < 0.55) {
+          const twilight = Math.sin(illumination * Math.PI) * 34
+          red += twilight
+          green += twilight * 0.55
+          blue += twilight * 0.2
+        }
+
+        pixels[offset] = red > 255 ? 255 : red
+        pixels[offset + 1] = green > 255 ? 255 : green
+        pixels[offset + 2] = blue > 255 ? 255 : blue
+        pixels[offset + 3] = Math.min(255, (1 - r2) * half * 3 + 40)
+      }
+    }
+
+    sphereContext.putImageData(sphereImage, 0, 0)
+    context.save()
+    context.beginPath()
+    context.arc(cx, cy, radius, 0, Math.PI * 2)
+    context.clip()
+    context.drawImage(sphereCanvas, cx - radius, cy - radius, radius * 2, radius * 2)
+    context.restore()
+    return true
+  }
+
+  function drawOceanFallback() {
     const { cx, cy, radius } = metric
     const glow = context.createRadialGradient(
       cx - radius * 0.28,
@@ -172,12 +412,6 @@ export function createGlobe(canvas, options = {}) {
     context.arc(cx, cy, radius, 0, Math.PI * 2)
     context.fillStyle = glow
     context.fill()
-
-    context.beginPath()
-    context.arc(cx, cy, radius + 1, 0, Math.PI * 2)
-    context.strokeStyle = PALETTE.globeEdge
-    context.lineWidth = 1.4
-    context.stroke()
   }
 
   function rimAnchor(point) {
@@ -216,11 +450,12 @@ export function createGlobe(canvas, options = {}) {
   }
 
   function drawOutlines() {
+    const fill = !textureReady()
     for (const isoA2 of Object.keys(outlines)) {
       const rings = outlines[isoA2]
       rings.forEach((ring) => {
         const projected = ring.map(([lng, lat]) => project(lng, lat))
-        fillRing(projected)
+        if (fill) fillRing(projected)
         traceSegments(clipPolyline(projected), false)
         context.strokeStyle = PALETTE.landStroke
         context.lineWidth = 0.7
@@ -306,7 +541,7 @@ export function createGlobe(canvas, options = {}) {
       const radius = (2.2 + depth * 2.6) * (highlighted ? 1.6 : 1)
       context.beginPath()
       context.arc(x, y, radius + 1.5, 0, Math.PI * 2)
-      context.fillStyle = 'rgba(255, 255, 255, 0.9)'
+      context.fillStyle = 'rgba(255, 255, 255, 0.92)'
       context.fill()
       context.beginPath()
       context.arc(x, y, radius, 0, Math.PI * 2)
@@ -341,25 +576,10 @@ export function createGlobe(canvas, options = {}) {
   function render(state = {}) {
     if (!measure()) return
     context.clearRect(0, 0, metric.width, metric.height)
-    context.fillStyle = PALETTE.space
-    context.fillRect(0, 0, metric.width, metric.height)
-
-    const shadow = context.createRadialGradient(
-      metric.cx + metric.radius * 0.3,
-      metric.cy + metric.radius * 0.4,
-      metric.radius * 0.2,
-      metric.cx,
-      metric.cy,
-      metric.radius * 1.25,
-    )
-    shadow.addColorStop(0, PALETTE.shadow)
-    shadow.addColorStop(1, 'rgba(30, 52, 86, 0)')
-    context.beginPath()
-    context.arc(metric.cx, metric.cy, metric.radius * 1.12, 0, Math.PI * 2)
-    context.fillStyle = shadow
-    context.fill()
-
-    drawOcean()
+    drawSpace()
+    const textured = drawTexturedSphere()
+    if (!textured) drawOceanFallback()
+    drawAtmosphere()
     drawOutlines()
     drawPins(state)
     lastHover = state.hoverIso ?? null
@@ -418,5 +638,12 @@ export function createGlobe(canvas, options = {}) {
     getZoom() {
       return zoom
     },
+    setLightMode(mode) {
+      if (Object.values(LIGHT_MODE).includes(mode)) lightMode = mode
+    },
+    getLightMode() {
+      return lightMode
+    },
+    getTextureState,
   }
 }

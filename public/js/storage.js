@@ -1,158 +1,133 @@
-// Browser persistence. All storage failures degrade to in-memory play.
+// Domain-level persistence on top of the versioned envelope in persistence.js.
+// Progress is validated entry by entry, so one corrupt region save cannot take
+// down the rest of the list or the page.
 
-import { exportGame, importGame } from './state.js'
+import { readData, writeData, removeData } from './persistence.js'
 
-const SAVE_KEY = 'minesweeper-world:save:v1'
-const BEST_KEY = 'minesweeper-world:best:v1'
-const WHEEL_MODE_KEY = 'minesweeper-world:wheel-mode:v1'
-const PROGRESS_KEY = 'minesweeper-world:progress:v1'
-const VIEW_KEY = 'minesweeper-world:view:v1'
+const LEGACY_PROGRESS_KEY = 'minesweeper-world:progress:v1'
+const LEGACY_VIEW_KEY = 'minesweeper-world:view:v1'
+const LEGACY_WHEEL_KEY = 'minesweeper-world:wheel-mode:v1'
+const VIEW_NAMES = new Set(['globe', 'country', 'region'])
+const SNAPSHOT_VERSION = 1
 
-function getStorage() {
-  try {
-    return typeof localStorage === 'undefined' ? null : localStorage
-  } catch (error) {
-    return null
+let progressCache = null
+
+function isGameSnapshot(game) {
+  return Boolean(
+    game &&
+      typeof game === 'object' &&
+      game.version === SNAPSHOT_VERSION &&
+      Number.isInteger(game.rows) &&
+      game.rows > 0 &&
+      Number.isInteger(game.cols) &&
+      game.cols > 0 &&
+      Number.isInteger(game.mineCount) &&
+      game.mineCount >= 0 &&
+      typeof game.seed === 'string' &&
+      typeof game.status === 'string' &&
+      Array.isArray(game.revealed) &&
+      Array.isArray(game.flagged),
+  )
+}
+
+function sanitizeEntry(entry) {
+  if (!entry || typeof entry !== 'object' || !isGameSnapshot(entry.game)) return null
+  const best = Number(entry.bestMs)
+  return {
+    game: entry.game,
+    bestMs: Number.isFinite(best) && best > 0 ? best : null,
+    updatedAt: Number.isFinite(entry.updatedAt) ? entry.updatedAt : Date.now(),
   }
 }
 
-export function saveGame(game) {
-  const storage = getStorage()
-  if (!storage) return false
-  try {
-    storage.setItem(SAVE_KEY, JSON.stringify(exportGame(game)))
-    return true
-  } catch (error) {
-    return false
+function sanitizeProgress(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const clean = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (!/^[A-Z]{2}:/.test(key)) continue
+    const safe = sanitizeEntry(entry)
+    if (safe) clean[key] = safe
   }
+  return clean
 }
 
-export function loadGame() {
-  const storage = getStorage()
-  if (!storage) return null
-  try {
-    const raw = storage.getItem(SAVE_KEY)
-    if (!raw) return null
-    return importGame(JSON.parse(raw))
-  } catch (error) {
-    storage.removeItem(SAVE_KEY)
-    return null
-  }
-}
-
-export function clearGame() {
-  const storage = getStorage()
-  if (!storage) return
-  try {
-    storage.removeItem(SAVE_KEY)
-  } catch (error) {
-    // Ignore storage cleanup failures.
-  }
-}
-
-export function loadBestTime() {
-  const storage = getStorage()
-  if (!storage) return null
-  try {
-    const value = Number(storage.getItem(BEST_KEY))
-    return Number.isFinite(value) && value > 0 ? value : null
-  } catch (error) {
-    return null
-  }
-}
-
-export function loadWheelMode() {
-  const storage = getStorage()
-  if (!storage) return 'zoom'
-  try {
-    return storage.getItem(WHEEL_MODE_KEY) === 'pan' ? 'pan' : 'zoom'
-  } catch (error) {
-    return 'zoom'
-  }
-}
-
-export function saveWheelMode(mode) {
-  const storage = getStorage()
-  if (!storage) return
-  try {
-    storage.setItem(WHEEL_MODE_KEY, mode === 'pan' ? 'pan' : 'zoom')
-  } catch (error) {
-    // Ignore storage write failures.
-  }
-}
-
-export function saveBestTime(elapsedMs) {
-  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return loadBestTime()
-  const storage = getStorage()
-  const current = loadBestTime()
-  const best = current === null ? elapsedMs : Math.min(current, elapsedMs)
-  if (storage) {
-    try {
-      storage.setItem(BEST_KEY, String(best))
-    } catch (error) {
-      // Ignore storage write failures.
-    }
-  }
-  return best
+function sanitizeView(value) {
+  if (!value || typeof value !== 'object' || !VIEW_NAMES.has(value.view)) return null
+  if (value.view === 'globe') return { view: 'globe' }
+  const isoA2 = typeof value.isoA2 === 'string' && /^[A-Z]{2}$/.test(value.isoA2) ? value.isoA2 : null
+  if (!isoA2) return null
+  if (value.view === 'country') return { view: 'country', isoA2 }
+  if (typeof value.regionId !== 'string' || !value.regionId) return null
+  return { view: 'region', isoA2, regionId: value.regionId }
 }
 
 export function loadProgress() {
-  const storage = getStorage()
-  if (!storage) return {}
-  try {
-    const raw = storage.getItem(PROGRESS_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' ? parsed : {}
-  } catch (error) {
-    return {}
-  }
+  if (progressCache) return progressCache
+  const stored = readData('progress', {
+    legacyKey: LEGACY_PROGRESS_KEY,
+    migrate(raw) {
+      try {
+        const parsed = JSON.parse(raw)
+        const clean = sanitizeProgress(parsed)
+        return Object.keys(clean).length > 0 ? clean : null
+      } catch (error) {
+        return null
+      }
+    },
+  })
+  progressCache = sanitizeProgress(stored)
+  return progressCache
 }
 
 export function saveProgressEntry(key, entry) {
-  const storage = getStorage()
-  if (!storage || !key) return false
-  try {
-    const progress = loadProgress()
-    progress[key] = entry
-    storage.setItem(PROGRESS_KEY, JSON.stringify(progress))
-    return true
-  } catch (error) {
-    return false
-  }
+  if (!key) return false
+  const safe = sanitizeEntry(entry)
+  if (!safe) return false
+  const progress = loadProgress()
+  progress[key] = safe
+  return writeData('progress', progress)
 }
 
+// Clears one region only. Other regions, best times, and the view stay intact.
 export function clearProgressEntry(key) {
-  const storage = getStorage()
-  if (!storage || !key) return
-  try {
-    const progress = loadProgress()
-    delete progress[key]
-    storage.setItem(PROGRESS_KEY, JSON.stringify(progress))
-  } catch (error) {
-    // Ignore storage write failures.
-  }
+  if (!key) return
+  const progress = loadProgress()
+  delete progress[key]
+  writeData('progress', progress, { immediate: true })
 }
 
 export function loadViewState() {
-  const storage = getStorage()
-  if (!storage) return null
-  try {
-    const raw = storage.getItem(VIEW_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' ? parsed : null
-  } catch (error) {
-    return null
-  }
+  const stored = readData('view', {
+    legacyKey: LEGACY_VIEW_KEY,
+    migrate(raw) {
+      try {
+        return sanitizeView(JSON.parse(raw))
+      } catch (error) {
+        return null
+      }
+    },
+  })
+  const view = sanitizeView(stored)
+  if (stored && !view) removeData('view')
+  return view
 }
 
 export function saveViewState(state) {
-  const storage = getStorage()
-  if (!storage) return
-  try {
-    storage.setItem(VIEW_KEY, JSON.stringify(state))
-  } catch (error) {
-    // Ignore storage write failures.
-  }
+  const view = sanitizeView(state)
+  if (!view) return
+  writeData('view', view, { immediate: true })
+}
+
+export function loadWheelMode() {
+  const stored = readData('wheel-mode', {
+    legacyKey: LEGACY_WHEEL_KEY,
+    migrate(raw) {
+      return raw === 'pan' || raw === 'zoom' ? raw : null
+    },
+  })
+  return stored === 'pan' ? 'pan' : 'zoom'
+}
+
+export function saveWheelMode(mode) {
+  writeData('wheel-mode', mode === 'pan' ? 'pan' : 'zoom', { immediate: true })
 }

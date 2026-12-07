@@ -345,6 +345,12 @@ export function createStore({ world }) {
     getCountryOutlines,
     getOutlineCells: outlineCells,
     getMaskBounds: maskBounds,
+    getGrid() {
+      if (view.name !== VIEW.REGION) return null
+      const countryFile = countryFiles.get(view.isoA2)
+      const region = countryFile && countryFile.regions[view.regionId]
+      return region && region.grid ? { ...region.grid } : null
+    },
     getSnapshot() {
       return game ? getSnapshot(game) : null
     },

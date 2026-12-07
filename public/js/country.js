@@ -1,20 +1,23 @@
-// Flat country map: draws province outlines and hit-tests the playable regions.
+// Flat country map: satellite tiles underneath translucent province fills.
 // Outline points are [lng, mercatorRadians]; centers are plain [lng, lat].
+
+import { drawMercatorImagery } from './tiles.js'
 
 const DEG = Math.PI / 180
 const PADDING = 46
 
 const PALETTE = Object.freeze({
-  water: '#e4eef9',
-  land: '#eef3f9',
-  landStroke: 'rgba(126, 150, 180, 0.75)',
-  playable: '#dbe8ff',
-  playableStroke: '#2563eb',
-  hover: '#c7dcff',
-  selected: '#9fc1ff',
-  label: '#101828',
-  labelMuted: '#667085',
-  pill: 'rgba(255, 255, 255, 0.92)',
+  waterTop: '#102030',
+  water: '#060d16',
+  land: 'rgba(12, 24, 40, 0.16)',
+  landStroke: 'rgba(220, 235, 255, 0.5)',
+  playable: 'rgba(37, 99, 235, 0.24)',
+  playableStroke: 'rgba(140, 190, 255, 0.92)',
+  hover: 'rgba(96, 165, 250, 0.34)',
+  selected: 'rgba(59, 130, 246, 0.44)',
+  label: '#ffffff',
+  labelMuted: '#dbe7f7',
+  pill: 'rgba(8, 16, 28, 0.72)',
 })
 
 function mercatorRadians(lat) {
@@ -134,9 +137,9 @@ export function createCountryView(canvas) {
     } else {
       context.rect(position.x - width / 2, position.y - 10, width, 20)
     }
-    context.fillStyle = highlighted ? 'rgba(255, 255, 255, 0.96)' : PALETTE.pill
+    context.fillStyle = highlighted ? 'rgba(240, 247, 255, 0.95)' : PALETTE.pill
     context.fill()
-    context.fillStyle = highlighted ? PALETTE.label : PALETTE.labelMuted
+    context.fillStyle = highlighted ? '#0b1526' : PALETTE.labelMuted
     context.fillText(text, position.x, position.y)
   }
 
@@ -144,10 +147,11 @@ export function createCountryView(canvas) {
     if (!measure()) return
     context.clearRect(0, 0, metric.width, metric.height)
     const water = context.createLinearGradient(0, 0, 0, metric.height)
-    water.addColorStop(0, '#eef5fc')
+    water.addColorStop(0, PALETTE.waterTop)
     water.addColorStop(1, PALETTE.water)
     context.fillStyle = water
     context.fillRect(0, 0, metric.width, metric.height)
+    drawMercatorImagery(context, metric)
 
     const byCode = new Map(regions.map((region) => [region.isoCode, region]))
     for (const [isoCode, rings] of Object.entries(provinces)) {

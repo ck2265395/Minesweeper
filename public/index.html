@@ -60,6 +60,12 @@
             <canvas id="map-canvas" aria-label="世界地图"></canvas>
             <canvas id="board-canvas" aria-label="扫雷棋盘" hidden></canvas>
             <p class="view-hint" id="view-hint"></p>
+            <div class="light-toggle" id="light-toggle" role="group" aria-label="地球光照">
+              <button type="button" data-light="day">日间</button>
+              <button type="button" data-light="night" class="is-active">夜间</button>
+              <button type="button" data-light="auto">实时</button>
+            </div>
+            <p class="map-status" id="map-status" role="status" aria-live="polite" hidden></p>
             <div class="toast" id="toast" role="status" aria-live="polite"></div>
           </div>
 
@@ -98,6 +104,6 @@
       </main>
     </div>
 
-    <script type="module" src="./js/main.js?v=32"></script>
+    <script type="module" src="./js/main.js?v=34"></script>
   </body>
 </html>

@@ -407,6 +407,7 @@ span.country-flag {
   color: var(--text-muted);
   cursor: pointer;
   border-radius: 6px;
+  white-space: nowrap;
 }
 
 .crumb:hover {
@@ -562,6 +563,69 @@ span.country-flag {
   display: none;
 }
 
+.light-toggle {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(8, 16, 28, 0.62);
+  border: 1px solid rgba(140, 180, 235, 0.28);
+  box-shadow: 0 8px 24px rgba(3, 8, 18, 0.4);
+  backdrop-filter: blur(8px);
+}
+
+.light-toggle[hidden] {
+  display: none;
+}
+
+.light-toggle button {
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(220, 235, 255, 0.72);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.light-toggle button:hover {
+  color: #fff;
+}
+
+.light-toggle button.is-active {
+  background: rgba(118, 170, 245, 0.28);
+  color: #fff;
+}
+
+.map-status {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(8, 16, 28, 0.7);
+  border: 1px solid rgba(140, 180, 235, 0.24);
+  color: rgba(220, 235, 255, 0.88);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+}
+
+.map-status[hidden] {
+  display: none;
+}
+
+.map-status.is-error {
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fecaca;
+}
+
 .toast {
   position: absolute;
   left: 50%;
@@ -589,10 +653,11 @@ span.country-flag {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 9px 12px;
+  padding: 10px 14px;
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface-solid);
+  box-shadow: 0 1px 2px rgba(30, 52, 86, 0.04);
 }
 
 .board-tools[hidden] {
@@ -605,20 +670,20 @@ span.country-flag {
   gap: 2px;
   padding: 3px;
   border-radius: 10px;
-  background: #f1f5f9;
+  background: #eef2f8;
 }
 
 .tool-button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  height: 32px;
   padding: 0 10px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   font-size: 12px;
-  color: var(--text-muted);
+  color: #475467;
   cursor: pointer;
 }
 
@@ -666,7 +731,7 @@ span.country-flag {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: var(--text-muted);
+  color: #475467;
 }
 
 .wheel-setting select,
@@ -749,5 +814,48 @@ span.country-flag {
 
   .hud {
     gap: 12px;
+  }
+}
+
+@media (max-width: 560px) {
+  .topbar {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .breadcrumb {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .crumb {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .hud {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    margin-left: 0;
+    gap: 10px 14px;
+  }
+
+  .hud-stat {
+    min-width: 40px;
+    text-align: left;
+  }
+
+  .status-pill {
+    margin-left: auto;
+  }
+
+  .board-tools {
+    gap: 8px;
+    padding: 8px 10px;
+  }
+
+  .seed-field input {
+    width: 96px;
   }
 }

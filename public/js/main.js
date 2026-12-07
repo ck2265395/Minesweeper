@@ -8,6 +8,12 @@ import { createRenderer } from './renderer.js'
 import { GAME_STATUS } from './state.js'
 import { createStore, VIEW } from './store.js'
 import { loadWheelMode, saveWheelMode } from './storage.js'
+import {
+  drawGridImagery,
+  getTileStatus,
+  onTilesChanged,
+  resetTileStatus,
+} from './tiles.js'
 
 const DRAG_THRESHOLD_PX = 6
 const DOUBLE_TAP_MS = 320
@@ -46,6 +52,8 @@ const backButton = document.querySelector('#back-button')
 const hud = document.querySelector('#hud')
 const viewHint = document.querySelector('#view-hint')
 const toast = document.querySelector('#toast')
+const lightToggle = document.querySelector('#light-toggle')
+const mapStatus = document.querySelector('#map-status')
 const boardTools = document.querySelector('#board-tools')
 const seedInput = document.querySelector('#seed-input')
 const newGameButton = document.querySelector('#new-game')
@@ -61,6 +69,10 @@ const renderer = createRenderer(boardCanvas, camera)
 const globe = createGlobe(mapCanvas, {
   onFlagLoad: () => {
     if (store && store.getView().name === VIEW.GLOBE) renderMap()
+  },
+  onTextureChange: () => {
+    if (store && store.getView().name === VIEW.GLOBE) renderMap()
+    updateMapStatus()
   },
 })
 const country = createCountryView(mapCanvas)
@@ -103,6 +115,102 @@ function showToast(text, duration = 2200) {
 function isMapView() {
   return store.getView().name !== VIEW.REGION
 }
+
+/* ---------- map imagery status ---------- */
+
+function syncLightToggle() {
+  const isGlobe = store && store.getView().name === VIEW.GLOBE
+  lightToggle.hidden = !isGlobe
+  const mode = globe.getLightMode()
+  for (const button of lightToggle.querySelectorAll('button')) {
+    button.classList.toggle('is-active', button.dataset.light === mode)
+  }
+}
+
+function updateMapStatus() {
+  if (!store) return
+  const view = store.getView()
+  let text = ''
+  let isError = false
+  if (view.name === VIEW.GLOBE) {
+    const state = globe.getTextureState()
+    if (state.day === 'failed' || state.night === 'failed') {
+      text = '卫星贴图加载失败，已回退轮廓'
+      isError = true
+    } else if (state.day === 'loading' || state.night === 'loading') {
+      text = '卫星地表贴图加载中…'
+    }
+  } else {
+    const stats = getTileStatus()
+    if (stats.failed > 0 && stats.ready === 0) {
+      text = '卫星瓦片加载失败，请检查网络'
+      isError = true
+    } else if (stats.loading > 0) {
+      text = `卫星瓦片加载中 ${stats.ready}/${stats.ready + stats.loading}`
+    }
+  }
+  mapStatus.textContent = text
+  mapStatus.hidden = !text
+  mapStatus.classList.toggle('is-error', isError)
+}
+
+function ensureMapSurface() {
+  const parent = mapCanvas.parentElement
+  const width = parent ? parent.clientWidth : 0
+  const height = parent ? parent.clientHeight : 0
+  if (!width || !height) return null
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  if (mapCanvas.width !== Math.round(width * dpr) || mapCanvas.height !== Math.round(height * dpr)) {
+    mapCanvas.width = Math.round(width * dpr)
+    mapCanvas.height = Math.round(height * dpr)
+  }
+  const context = mapCanvas.getContext('2d')
+  context.setTransform(dpr, 0, 0, dpr, 0, 0)
+  return { context, width, height }
+}
+
+// Satellite imagery behind the translucent region board on the map canvas.
+function renderRegionImagery() {
+  const grid = store.getGrid()
+  if (!grid) return
+  const surface = ensureMapSurface()
+  if (!surface) return
+  const { context, width, height } = surface
+  context.clearRect(0, 0, width, height)
+  const water = context.createLinearGradient(0, 0, 0, height)
+  water.addColorStop(0, '#102030')
+  water.addColorStop(1, '#060d16')
+  context.fillStyle = water
+  context.fillRect(0, 0, width, height)
+  const state = camera.getState()
+  drawGridImagery(context, {
+    width,
+    height,
+    offsetX: state.offsetX,
+    offsetY: state.offsetY,
+    cellSize: state.cellSize,
+    grid,
+  })
+}
+
+for (const button of lightToggle.querySelectorAll('button')) {
+  button.addEventListener('click', () => {
+    globe.setLightMode(button.dataset.light)
+    syncLightToggle()
+    if (store && store.getView().name === VIEW.GLOBE) renderMap()
+  })
+}
+
+onTilesChanged(() => {
+  if (!store) return
+  const view = store.getView()
+  if (view.name === VIEW.COUNTRY) {
+    renderMap()
+  } else if (view.name === VIEW.REGION) {
+    renderRegionImagery()
+    updateMapStatus()
+  }
+})
 
 /* ---------- chrome (breadcrumb / hud / hint) ---------- */
 
@@ -321,6 +429,7 @@ function renderMap() {
   } else if (view.name === VIEW.COUNTRY) {
     country.render({ hoverCode })
   }
+  updateMapStatus()
 }
 
 function renderBoard() {
@@ -330,7 +439,10 @@ function renderBoard() {
     hover: hoverCell,
     flagMode,
     outlines: store.getOutlineCells(),
+    imagery: true,
   })
+  renderRegionImagery()
+  updateMapStatus()
   const state = camera.getState()
   zoomResetButton.textContent = `${Math.round(state.zoomPercent)}%`
 }
@@ -374,10 +486,13 @@ function syncView() {
   const view = store.getView()
   const isRegion = view.name === VIEW.REGION
 
-  mapCanvas.hidden = isRegion
+  renderer.cancelAnimation()
+  mapCanvas.hidden = false
   boardCanvas.hidden = !isRegion
   boardTools.hidden = !isRegion
   viewHint.hidden = isRegion
+  resetTileStatus()
+  syncLightToggle()
 
   if (view.name === VIEW.COUNTRY) {
     country.setData({
@@ -446,22 +561,31 @@ function goBack() {
 
 /* ---------- board interaction ---------- */
 
-function afterBoardAction() {
+function afterBoardAction(result) {
   renderBoard()
   renderHud()
   renderSidebar()
+  if (!result) return
+  const snapshot = store.getSnapshot()
+  if (result.hitMine && snapshot && snapshot.explodedIndex >= 0) {
+    renderer.playExplosion(snapshot.explodedIndex)
+    return
+  }
+  if (Array.isArray(result.cells) && result.cells.length > 0) {
+    renderer.playReveal(result.cells)
+  }
 }
 
 function handleReveal(cell) {
   const result = store.reveal(cell.row, cell.col)
   if (!result || !result.ok) return
-  afterBoardAction()
+  afterBoardAction(result)
 }
 
 function handleChord(cell) {
   const result = store.chord(cell.row, cell.col)
   if (!result || !result.ok) return
-  afterBoardAction()
+  afterBoardAction(result)
 }
 
 function handleFlag(cell) {
@@ -505,6 +629,7 @@ function handleTap(cell) {
 
 function startNewGame(seed) {
   if (!store.resetGame(seed)) return
+  renderer.cancelAnimation()
   hoverCell = null
   lastTap = null
   const snapshot = store.getSnapshot()
