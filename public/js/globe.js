@@ -105,6 +105,7 @@ export function createGlobe(canvas, options = {}) {
   const onTextureChange =
     typeof options.onTextureChange === 'function' ? options.onTextureChange : null
   const flagCache = new Map()
+  const avatarCache = new Map()
   const textures = { day: null, night: null, dayFailed: false, nightFailed: false }
   const sphereCanvas = document.createElement('canvas')
   const sphereContext = sphereCanvas.getContext('2d')
@@ -118,6 +119,7 @@ export function createGlobe(canvas, options = {}) {
   let lightMode = LIGHT_MODE.NIGHT
   let metric = { width: 0, height: 0, cx: 0, cy: 0, radius: 0, dpr: 1 }
   let pins = []
+  let conquestPins = []
   let lastHover = null
 
   function loadTexture(name, file) {
@@ -522,6 +524,56 @@ export function createGlobe(canvas, options = {}) {
     context.stroke()
   }
 
+  function avatarImage(url) {
+    if (!url) return null
+    const cached = avatarCache.get(url)
+    if (cached) return cached.complete && cached.naturalWidth > 0 ? cached : null
+    const image = new Image()
+    image.decoding = 'async'
+    image.onload = () => {
+      if (onFlagLoad) onFlagLoad()
+    }
+    image.src = url
+    avatarCache.set(url, image)
+    return null
+  }
+
+  // Each country keeps one avatar per conqueror, anchored at that player's most
+  // recent conquest. Back-hemisphere anchors are skipped so the globe stays clean.
+  function drawConquests(state) {
+    conquestPins = []
+    const items = Array.isArray(state.conquests) ? state.conquests : []
+    for (const item of items) {
+      if (!item || !Number.isFinite(item.lng) || !Number.isFinite(item.lat)) continue
+      const point = project(item.lng, item.lat)
+      if (point.z <= HORIZON + 0.02) continue
+      const radius = 5 + point.z * 5
+      context.beginPath()
+      context.arc(point.x, point.y, radius + 2, 0, Math.PI * 2)
+      context.fillStyle = 'rgba(255, 209, 102, 0.92)'
+      context.fill()
+      const image = avatarImage(item.avatarUrl)
+      context.save()
+      context.beginPath()
+      context.arc(point.x, point.y, radius, 0, Math.PI * 2)
+      context.closePath()
+      context.clip()
+      if (image) {
+        context.drawImage(image, point.x - radius, point.y - radius, radius * 2, radius * 2)
+      } else {
+        context.fillStyle = '#2f6fb5'
+        context.fillRect(point.x - radius, point.y - radius, radius * 2, radius * 2)
+        context.fillStyle = 'rgba(255, 255, 255, 0.95)'
+        context.font = `600 ${Math.round(radius)}px "PingFang SC", "Microsoft YaHei", sans-serif`
+        context.textAlign = 'center'
+        context.textBaseline = 'middle'
+        context.fillText((item.name || '?').slice(0, 1).toUpperCase(), point.x, point.y)
+      }
+      context.restore()
+      conquestPins.push({ x: point.x, y: point.y, depth: point.z, conquest: item })
+    }
+  }
+
   function drawPins(state) {
     pins = []
     const hoverIso = state.hoverIso ?? null
@@ -582,6 +634,7 @@ export function createGlobe(canvas, options = {}) {
     drawAtmosphere()
     drawOutlines()
     drawPins(state)
+    drawConquests(state)
     lastHover = state.hoverIso ?? null
   }
 
@@ -619,6 +672,23 @@ export function createGlobe(canvas, options = {}) {
     return best
   }
 
+  function hitTestConquest(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect()
+    const x = clientX - rect.left
+    const y = clientY - rect.top
+    let best = null
+    let bestDistance = Infinity
+    for (const pin of conquestPins) {
+      const distance = (pin.x - x) ** 2 + (pin.y - y) ** 2
+      const tolerance = 10 + pin.depth * 5
+      if (distance < tolerance * tolerance && distance < bestDistance) {
+        bestDistance = distance
+        best = pin.conquest
+      }
+    }
+    return best
+  }
+
   return {
     setData(next) {
       countries = Array.isArray(next.countries) ? next.countries : []
@@ -629,6 +699,7 @@ export function createGlobe(canvas, options = {}) {
     zoomBy,
     reset,
     hitTest,
+    hitTestConquest,
     getSensitivity() {
       return SENSITIVITY
     },

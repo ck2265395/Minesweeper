@@ -327,6 +327,31 @@ export function createApiRouter({
     ok(response, { player: result.player })
   }
 
+  function handleLeaderboard(request, response) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    ok(response, gameService.getLeaderboard(currentPlayer(request)))
+  }
+
+  async function handleMemory(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    const body = await readJson(request)
+    const result = await gameService.saveMemory({
+      player,
+      isoA2: body.isoA2,
+      regionId: body.regionId,
+      title: body.title,
+      body: body.body,
+      badge: body.badge,
+      cellIndex: body.cellIndex,
+      lng: body.lng,
+      lat: body.lat,
+    })
+    if (!result.ok) return fail(response, result.status || 400, result.reason || 'memory-failed')
+    ok(response, { memory: result.memory })
+  }
+
   async function handle(request, response) {
     const url = new URL(request.url || '/', 'http://localhost')
     const pathname = url.pathname
@@ -347,6 +372,8 @@ export function createApiRouter({
       if (pathname === '/api/regions/leave') return await handleLeaveRegion(request, response)
       if (pathname === '/api/settings/privacy') return await handlePrivacy(request, response)
       if (pathname === '/api/settings/profile') return await handleProfileUpdate(request, response)
+      if (pathname === '/api/leaderboard') return handleLeaderboard(request, response)
+      if (pathname === '/api/memory') return await handleMemory(request, response)
 
       const playerMatch = /^\/api\/players\/([^/]+)$/.exec(pathname)
       if (playerMatch) return handleProfile(request, response, decodeURIComponent(playerMatch[1]))

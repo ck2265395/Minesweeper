@@ -53,6 +53,7 @@ export function createGame(options = {}) {
   const mask = options.mask ?? null
   const landCells = mask ? countLand(mask) : rows * cols
   const mineCount = options.mineCount ?? DEFAULT_BOARD.mineCount
+  const safeCells = Array.isArray(options.safeCells) ? options.safeCells.slice() : []
   if (!Number.isInteger(rows) || !Number.isInteger(cols) || rows < 2 || cols < 2) {
     throw new RangeError('rows and cols must be integers greater than one')
   }
@@ -66,6 +67,7 @@ export function createGame(options = {}) {
     mask,
     landCells,
     mineCount,
+    safeCells,
     seed: normalizeSeedValue(options.seed ?? Date.now()),
     status: GAME_STATUS.READY,
     revealed: new Uint8Array(rows * cols),
@@ -94,6 +96,7 @@ function resolveMines(game, row, col) {
     mineCount: game.mineCount,
     seed: game.seed,
     safeZone,
+    safeCells: game.safeCells,
     mask: game.mask,
   })
   game.mines = layout.mines
@@ -337,6 +340,7 @@ export function exportGame(game, now = Date.now()) {
     cols: game.cols,
     mineCount: game.mineCount,
     seed: game.seed,
+    safeCells: Array.isArray(game.safeCells) ? game.safeCells.slice() : [],
     status: game.status,
     firstClick: game.firstClick
       ? {
@@ -364,11 +368,17 @@ export function importGame(payload, now = Date.now(), options = {}) {
   }
 
   const mask = options.mask ?? null
+  const safeCells = Array.isArray(options.safeCells)
+    ? options.safeCells
+    : Array.isArray(payload.safeCells)
+      ? payload.safeCells
+      : []
   const game = createGame({
     rows: payload.rows,
     cols: payload.cols,
     mineCount: payload.mineCount,
     seed: payload.seed,
+    safeCells,
     mask,
   })
   const total = game.rows * game.cols
@@ -421,6 +431,7 @@ export function importGame(payload, now = Date.now(), options = {}) {
     mineCount: game.mineCount,
     seed: game.seed,
     safeZone,
+    safeCells: game.safeCells,
     mask: game.mask,
   })
   game.mines = layout.mines

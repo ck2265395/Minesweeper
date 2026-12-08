@@ -47,6 +47,27 @@ const NUMBER_COLORS = Object.freeze([
 const REVEAL_DURATION_MS = 320
 const EXPLOSION_DURATION_MS = 2000
 const REVEAL_RIPPLE_LIMIT = 48
+const AVATAR_STAMP_ALPHA = 0.3
+const LANDMARK_TONE = 'rgba(199, 138, 30,'
+
+function drawLandmarkMarker(context, left, top, box, discovered) {
+  const centerX = left + box / 2
+  const centerY = top + box / 2
+  const radius = box * (discovered ? 0.33 : 0.19)
+  context.save()
+  context.strokeStyle = `${LANDMARK_TONE} ${discovered ? 0.9 : 0.5})`
+  context.fillStyle = `${LANDMARK_TONE} ${discovered ? 0.22 : 0.12})`
+  context.lineWidth = Math.max(1, box * 0.055)
+  context.beginPath()
+  context.moveTo(centerX, centerY - radius)
+  context.lineTo(centerX + radius, centerY)
+  context.lineTo(centerX, centerY + radius)
+  context.lineTo(centerX - radius, centerY)
+  context.closePath()
+  context.fill()
+  context.stroke()
+  context.restore()
+}
 
 function clamp01(value) {
   return Math.min(1, Math.max(0, value))
@@ -187,6 +208,37 @@ export function createRenderer(canvas, camera) {
   let lastOptions = {}
   let animation = null
   let frameId = 0
+  const avatarCache = new Map()
+
+  function avatarImage(url) {
+    if (!url) return null
+    const cached = avatarCache.get(url)
+    if (cached) return cached.complete && cached.naturalWidth > 0 ? cached : null
+    const image = new Image()
+    image.decoding = 'async'
+    image.src = url
+    avatarCache.set(url, image)
+    return null
+  }
+
+  // A faint operator stamp sits in the corner of every revealed cell so numbers
+  // and flags keep the foreground. The server owns the cell-to-player mapping.
+  function drawOperatorStamp(context, url, left, top, box) {
+    if (box < 14) return
+    const image = avatarImage(url)
+    if (!image) return
+    const radius = box * 0.2
+    const centerX = left + box * 0.27
+    const centerY = top + box * 0.27
+    context.save()
+    context.globalAlpha = AVATAR_STAMP_ALPHA
+    context.beginPath()
+    context.arc(centerX, centerY, radius, 0, Math.PI * 2)
+    context.closePath()
+    context.clip()
+    context.drawImage(image, centerX - radius, centerY - radius, radius * 2, radius * 2)
+    context.restore()
+  }
 
   function ensureSize(snapshot) {
     const parent = canvas.parentElement
@@ -228,6 +280,14 @@ export function createRenderer(canvas, camera) {
     const hasMask = Boolean(snapshot.mask)
     const isTiny = cellSize < 4
     const imagery = Boolean(options.imagery) && hasMask
+    const landmarkByCell = new Map()
+    if (Array.isArray(snapshot.landmarks)) {
+      for (const landmark of snapshot.landmarks) {
+        if (landmark && Number.isInteger(landmark.cellIndex)) {
+          landmarkByCell.set(landmark.cellIndex, landmark)
+        }
+      }
+    }
 
     context.clearRect(0, 0, width, height)
     if (hasMask && imagery) {
@@ -282,6 +342,13 @@ export function createRenderer(canvas, camera) {
           context.lineWidth = 1
           context.stroke()
 
+          const stamp = snapshot.operators ? snapshot.operators[index] : null
+          if (stamp && snapshot.profiles) {
+            const profile = snapshot.profiles[stamp.playerId]
+            if (profile) drawOperatorStamp(context, profile.avatarUrl, left, top, box)
+          }
+          if (landmarkByCell.has(index)) drawLandmarkMarker(context, left, top, box, true)
+
           if (isMine) {
             drawMine(context, left, top, box, isExploded ? PALETTE.mineExploded : PALETTE.mine)
           } else {
@@ -328,6 +395,10 @@ export function createRenderer(canvas, camera) {
             context.fillStyle = PALETTE.flagWash
             context.fill()
           }
+        }
+
+        if (!isTiny && landmarkByCell.has(index)) {
+          drawLandmarkMarker(context, left, top, box, false)
         }
 
         if (isLost && isMine && !isFlagged) {

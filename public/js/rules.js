@@ -137,7 +137,16 @@ export function computeAdjacentCounts(rows, cols, mines) {
 
 // Builds a deterministic mine layout. Cells covered by the safe zone never hold mines.
 // When a mask is provided, only land cells (mask[index] === 1) can hold mines.
-export function buildMineLayout({ rows, cols, mineCount, seed, safeZone = [], mask = null }) {
+// safeCells pins landmark cells as always-safe regardless of the seed.
+export function buildMineLayout({
+  rows,
+  cols,
+  mineCount,
+  seed,
+  safeZone = [],
+  safeCells = [],
+  mask = null,
+}) {
   if (!Number.isInteger(rows) || !Number.isInteger(cols) || rows < 1 || cols < 1) {
     throw new RangeError('rows and cols must be positive integers')
   }
@@ -151,6 +160,9 @@ export function buildMineLayout({ rows, cols, mineCount, seed, safeZone = [], ma
     if (cell && inBounds(rows, cols, cell.row, cell.col)) {
       safeIndices.add(indexOf(cols, cell.row, cell.col))
     }
+  }
+  for (const index of safeCells) {
+    if (Number.isInteger(index) && index >= 0 && index < total) safeIndices.add(index)
   }
   if (mineCount > total - safeIndices.size) {
     throw new RangeError('mineCount exceeds the number of cells outside the safe zone')
@@ -189,6 +201,35 @@ export function buildMineLayout({ rows, cols, mineCount, seed, safeZone = [], ma
     mines,
     adjacent: computeAdjacentCounts(rows, cols, mines),
   }
+}
+
+// One avatar per (country, player): keep only that player's latest conquest so
+// a single country never stacks duplicates on the globe.
+export function dedupeConquests(regions) {
+  const byPlayer = new Map()
+  for (const [key, entry] of Object.entries(regions || {})) {
+    if (!entry || !entry.conqueror || !Array.isArray(entry.center)) continue
+    const isoA2 = key.slice(0, key.indexOf(':'))
+    if (!isoA2) continue
+    const openId = entry.conqueror.openId
+    if (!openId) continue
+    const dedupeKey = `${isoA2}:${openId}`
+    const at = Number(entry.conqueror.at) || 0
+    const existing = byPlayer.get(dedupeKey)
+    if (existing && existing.at >= at) continue
+    byPlayer.set(dedupeKey, {
+      key,
+      isoA2,
+      regionId: key.slice(isoA2.length + 1),
+      openId,
+      name: entry.conqueror.name || '玩家',
+      avatarUrl: entry.conqueror.avatarUrl || '',
+      at,
+      lng: entry.center[0],
+      lat: entry.center[1],
+    })
+  }
+  return [...byPlayer.values()]
 }
 
 // Reveals a cell and flood-fills blank regions with an iterative queue.

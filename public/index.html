@@ -83,6 +83,12 @@
             <div class="toast" id="toast" role="status" aria-live="polite"></div>
           </div>
 
+          <section class="region-strip" id="region-strip" hidden>
+            <div class="region-honour" id="region-honour"></div>
+            <div class="region-memory" id="region-memory"></div>
+            <button class="button ghost" type="button" id="open-memory" hidden>留痕</button>
+          </section>
+
           <div class="board-tools" id="board-tools" hidden>
             <div class="zoom-control" role="group" aria-label="缩放">
               <button type="button" class="tool-button" id="zoom-out" aria-label="缩小">−</button>
@@ -114,6 +120,8 @@
             <button class="button ghost" type="button" id="apply-seed">使用种子</button>
             <button class="button primary" type="button" id="new-game">新一局</button>
           </div>
+
+          <button type="button" class="rank-fab" id="open-leaderboard">排行</button>
         </section>
       </main>
     </div>
@@ -195,6 +203,87 @@
       </div>
     </div>
 
-    <script type="module" src="./js/main.js?v=40"></script>
+    <div class="leaderboard-gate" id="leaderboard-gate" hidden>
+      <div class="leaderboard-card" role="dialog" aria-modal="true" aria-labelledby="leaderboard-title">
+        <header class="leaderboard-head">
+          <div>
+            <p class="eyebrow">GLOBAL RANKING</p>
+            <h2 id="leaderboard-title">全服排行榜</h2>
+          </div>
+          <button type="button" class="profile-close" id="leaderboard-close" aria-label="关闭">×</button>
+        </header>
+        <div class="leaderboard-list" id="leaderboard-list"></div>
+        <p class="leaderboard-empty" id="leaderboard-empty" hidden>还没有玩家上榜，先去揭开一片陆地吧</p>
+      </div>
+    </div>
+
+    <div class="landmark-gate" id="landmark-gate" hidden>
+      <div class="landmark-card" role="dialog" aria-modal="true" aria-labelledby="landmark-name">
+        <span class="landmark-badge" id="landmark-badge"></span>
+        <h2 id="landmark-name"></h2>
+        <p class="landmark-desc" id="landmark-desc"></p>
+        <p class="landmark-source" id="landmark-source"></p>
+        <button class="button primary" type="button" id="landmark-close">继续扫雷</button>
+      </div>
+    </div>
+
+    <div class="celebrate-gate" id="celebrate-gate" hidden>
+      <div class="celebrate-card" role="dialog" aria-modal="true">
+        <p class="eyebrow">REGION CONQUERED</p>
+        <h2 id="celebrate-title"></h2>
+        <p class="celebrate-copy" id="celebrate-copy"></p>
+        <p class="celebrate-egg" id="celebrate-egg"></p>
+        <button class="button primary" type="button" id="celebrate-close">收下荣誉</button>
+      </div>
+    </div>
+
+    <div class="memory-gate" id="memory-gate" hidden>
+      <form class="memory-card" id="memory-form" role="dialog" aria-modal="true" aria-labelledby="memory-title">
+        <button type="button" class="profile-close" id="memory-close" aria-label="关闭">×</button>
+        <p class="eyebrow">REGION MEMORY</p>
+        <h2 id="memory-title">留下地区记忆</h2>
+        <p class="memory-hint" id="memory-hint"></p>
+        <label class="auth-field">
+          <span>锚点方式</span>
+          <select id="memory-anchor-mode">
+            <option value="cell">选择我揭开的格子</option>
+            <option value="coord">输入经纬度</option>
+          </select>
+        </label>
+        <label class="auth-field" id="memory-cell-field">
+          <span>格子序号（也可直接点击棋盘上我揭开的格子）</span>
+          <input id="memory-cell-input" type="number" min="0" step="1" placeholder="格子序号" />
+        </label>
+        <button class="button ghost" type="button" id="memory-pick">在棋盘上选格</button>
+        <div class="memory-coord-row" id="memory-coord-field" hidden>
+          <label class="auth-field">
+            <span>经度</span>
+            <input id="memory-lng" type="number" step="0.0001" placeholder="例如 116.39" />
+          </label>
+          <label class="auth-field">
+            <span>纬度</span>
+            <input id="memory-lat" type="number" step="0.0001" placeholder="例如 39.90" />
+          </label>
+        </div>
+        <label class="auth-field">
+          <span>标题（最多 36 字）</span>
+          <input id="memory-title" type="text" maxlength="36" placeholder="给这片土地起个名字" />
+        </label>
+        <label class="auth-field">
+          <span>正文（最多 240 字）</span>
+          <textarea id="memory-body" rows="4" maxlength="240" placeholder="写下你在这里的发现"></textarea>
+        </label>
+        <label class="auth-field">
+          <span>徽章（最多 12 字）</span>
+          <input id="memory-badge" type="text" maxlength="12" placeholder="例如 首登纪念" />
+        </label>
+        <p class="auth-note" id="memory-note" hidden></p>
+        <div class="auth-actions">
+          <button class="button primary" type="submit" id="memory-submit">保存记忆</button>
+        </div>
+      </form>
+    </div>
+
+    <script type="module" src="./js/main.js?v=42"></script>
   </body>
 </html>

@@ -14,6 +14,7 @@ import {
 import { createCamera } from './camera.js'
 import { createCountryView } from './country.js'
 import { createGlobe } from './globe.js'
+import { dedupeConquests } from './rules.js'
 import { createRenderer } from './renderer.js'
 import { GAME_STATUS } from './state.js'
 import { createStore, VIEW } from './store.js'
@@ -49,6 +50,20 @@ const REGION_STATUS_TEXT = Object.freeze({
   [GAME_STATUS.PLAYING]: '进行中',
   [GAME_STATUS.WON]: '已完成',
   [GAME_STATUS.LOST]: '触雷',
+})
+
+// One small national-flavoured line shown when a region is conquered.
+const COUNTRY_EGGS = Object.freeze({
+  CN: '长城与山河在此交汇，龙的传人继续前行。',
+  JP: '富士山下的樱花，为这片土地开了。',
+  FR: '塞纳河畔的灯火，为征服者点亮。',
+  US: '自由火炬越过山海，照到新大陆。',
+  GB: '巨石阵沉默千年，见证又一次落子。',
+  IT: '古罗马的石阶，记住了这一步。',
+  IN: '泰姬陵的倒影，映出新的足迹。',
+  BR: '基督像张开双臂，拥抱这片土地。',
+  EG: '金字塔的砂砾，掩不住新的传说。',
+  AU: '南半球的星空，为这片海岸亮起。',
 })
 
 const mapCanvas = document.querySelector('#map-canvas')
@@ -97,6 +112,41 @@ const roleTakeover = document.querySelector('#role-takeover')
 const profileGate = document.querySelector('#profile-gate')
 const profileClose = document.querySelector('#profile-close')
 const profileBody = document.querySelector('#profile-body')
+const regionStrip = document.querySelector('#region-strip')
+const regionHonour = document.querySelector('#region-honour')
+const regionMemory = document.querySelector('#region-memory')
+const openMemoryButton = document.querySelector('#open-memory')
+const openLeaderboardButton = document.querySelector('#open-leaderboard')
+const leaderboardGate = document.querySelector('#leaderboard-gate')
+const leaderboardClose = document.querySelector('#leaderboard-close')
+const leaderboardList = document.querySelector('#leaderboard-list')
+const leaderboardEmpty = document.querySelector('#leaderboard-empty')
+const landmarkGate = document.querySelector('#landmark-gate')
+const landmarkBadge = document.querySelector('#landmark-badge')
+const landmarkName = document.querySelector('#landmark-name')
+const landmarkDesc = document.querySelector('#landmark-desc')
+const landmarkSource = document.querySelector('#landmark-source')
+const landmarkClose = document.querySelector('#landmark-close')
+const celebrateGate = document.querySelector('#celebrate-gate')
+const celebrateTitle = document.querySelector('#celebrate-title')
+const celebrateCopy = document.querySelector('#celebrate-copy')
+const celebrateEgg = document.querySelector('#celebrate-egg')
+const celebrateClose = document.querySelector('#celebrate-close')
+const memoryGate = document.querySelector('#memory-gate')
+const memoryForm = document.querySelector('#memory-form')
+const memoryClose = document.querySelector('#memory-close')
+const memoryHint = document.querySelector('#memory-hint')
+const memoryAnchorMode = document.querySelector('#memory-anchor-mode')
+const memoryCellField = document.querySelector('#memory-cell-field')
+const memoryCellInput = document.querySelector('#memory-cell-input')
+const memoryPickButton = document.querySelector('#memory-pick')
+const memoryCoordField = document.querySelector('#memory-coord-field')
+const memoryLng = document.querySelector('#memory-lng')
+const memoryLat = document.querySelector('#memory-lat')
+const memoryTitle = document.querySelector('#memory-title')
+const memoryBodyInput = document.querySelector('#memory-body')
+const memoryBadge = document.querySelector('#memory-badge')
+const memoryNote = document.querySelector('#memory-note')
 
 const camera = createCamera()
 const renderer = createRenderer(boardCanvas, camera)
@@ -131,6 +181,13 @@ let clientId = getClientId()
 let presenceState = { total: 0, online: [] }
 let profileOpenId = ''
 const expanded = new Set()
+let currentRegionTag = ''
+let lastRegionStatus = ''
+const discoveredLandmarks = new Set()
+const landmarkQueue = []
+let memoryContext = null
+let pickMemoryCell = false
+let leaderboardOpen = false
 
 // Per-tab connection id: several tabs of one account stay one online player.
 function getClientId() {
@@ -651,6 +708,8 @@ function hudStat(label, value, tone) {
 function renderHud() {
   const view = store.getView()
   const nodes = []
+  const me = store.getPlayer()
+  nodes.push(hudStat('我的积分', String(me ? me.score || 0 : 0), 'is-accent'))
 
   if (view.name === VIEW.GLOBE) {
     let playableCountries = 0
@@ -976,6 +1035,282 @@ async function watchPlayer(region) {
   syncView()
 }
 
+/* ---------- score, leaderboard, honour, landmarks and memory ---------- */
+
+function countryNameOf(isoA2) {
+  const country = store.countries.find((item) => item.isoA2 === isoA2)
+  return country ? country.zhName : isoA2
+}
+
+function countryFlag(isoA2) {
+  const code = String(isoA2 || '').toUpperCase()
+  if (!/^[A-Z]{2}$/.test(code)) return ''
+  return String.fromCodePoint(...[...code].map((char) => 0x1f1e6 + char.charCodeAt(0) - 65))
+}
+
+function countryEggOf(isoA2) {
+  const text = COUNTRY_EGGS[isoA2] || '这片土地记住了新的脚步。'
+  return `${countryFlag(isoA2)} ${countryNameOf(isoA2)} · ${text}`
+}
+
+// One avatar per (country, player): keep only that player's latest conquest so
+// a single country never stacks duplicates on the globe.
+function collectConquests() {
+  return dedupeConquests(store.getWorldRegions() || {})
+}
+
+function medalClass(rank) {
+  if (rank === 1) return ' is-gold'
+  if (rank === 2) return ' is-silver'
+  if (rank === 3) return ' is-bronze'
+  return ''
+}
+
+function buildLeaderboardRow(entry) {
+  const row = document.createElement('div')
+  row.className = `leaderboard-row${entry.isMe ? ' is-me' : ''}`
+  row.tabIndex = 0
+
+  const rank = span('leaderboard-rank', entry.rank <= 3 ? String(entry.rank) : `#${entry.rank}`)
+  if (entry.rank <= 3) rank.classList.add('is-medal')
+  rank.classList.add(medalClass(entry.rank).trim())
+  row.append(rank)
+
+  row.append(avatarNode({ name: entry.name, avatarUrl: entry.avatarUrl }, 'leaderboard-avatar'))
+
+  const copy = document.createElement('div')
+  copy.className = 'leaderboard-copy'
+  const nameRow = document.createElement('div')
+  nameRow.className = 'leaderboard-name'
+  if (entry.online) nameRow.append(span('online-dot'))
+  nameRow.append(span('', entry.name || '玩家'))
+  if (entry.isMe) nameRow.append(span('leaderboard-tag', '我'))
+  copy.append(nameRow)
+  copy.append(span('leaderboard-meta', `有效揭格 ${entry.reveals || 0} · 踩雷 ${entry.hits || 0}`))
+  row.append(copy)
+
+  const score = document.createElement('div')
+  score.className = 'leaderboard-score'
+  score.textContent = String(entry.score || 0)
+  score.append(span('', '积分'))
+  row.append(score)
+
+  row.addEventListener('click', () => {
+    closeLeaderboard()
+    openProfile(entry.openId)
+  })
+  return row
+}
+
+function renderLeaderboard(data) {
+  const list = data && Array.isArray(data.list) ? data.list : []
+  leaderboardEmpty.hidden = list.length > 0
+  leaderboardEmpty.textContent = '还没有玩家上榜，先去揭开一片陆地吧'
+  leaderboardList.replaceChildren(...list.map(buildLeaderboardRow))
+}
+
+async function loadLeaderboard() {
+  try {
+    const data = await store.fetchLeaderboard()
+    renderLeaderboard(data)
+  } catch (error) {
+    leaderboardEmpty.hidden = false
+    leaderboardEmpty.textContent = '排行榜加载失败，请稍后重试'
+    leaderboardList.replaceChildren()
+  }
+}
+
+function openLeaderboard() {
+  leaderboardOpen = true
+  leaderboardGate.hidden = false
+  leaderboardEmpty.hidden = true
+  leaderboardList.replaceChildren(span('profile-loading', '加载中…'))
+  loadLeaderboard()
+}
+
+function closeLeaderboard() {
+  leaderboardOpen = false
+  leaderboardGate.hidden = true
+}
+
+function canLeaveMemory(snapshot) {
+  if (!snapshot || snapshot.status !== GAME_STATUS.WON) return false
+  const me = store.getPlayer()
+  if (!me) return false
+  if (store.getRole() === 'spectator') return false
+  for (const entry of Object.values(snapshot.operators || {})) {
+    if (!entry || entry.playerId !== me.openId) continue
+    if (entry.action === 'reveal' || entry.action === 'chord') return true
+  }
+  return false
+}
+
+function renderRegionExtras(snapshot) {
+  if (!snapshot) {
+    regionStrip.hidden = true
+    return
+  }
+  const conqueror = snapshot.conqueror
+  const memory = snapshot.memory
+  const canLeave = canLeaveMemory(snapshot)
+  regionStrip.hidden = !conqueror && !memory && !canLeave
+
+  const honour = []
+  if (conqueror) {
+    honour.push(avatarNode({ name: conqueror.name, avatarUrl: conqueror.avatarUrl }, 'honour-avatar'))
+    const copy = document.createElement('span')
+    const strong = document.createElement('strong')
+    strong.textContent = conqueror.name || '玩家'
+    copy.append(strong)
+    const suffix = conqueror.inferred ? '（按有效揭格补齐）' : ''
+    copy.append(document.createTextNode(` 征服了这里 · ${formatRelative(conqueror.at)}${suffix}`))
+    honour.push(copy)
+  } else {
+    honour.push(span('', '尚未有人征服这片区域'))
+  }
+  regionHonour.replaceChildren(...honour)
+
+  if (memory) {
+    regionMemory.textContent = `记忆 · ${memory.title} — ${memory.body || '（无正文）'} · 作者 ${memory.name || '玩家'}`
+  } else {
+    regionMemory.textContent = canLeave ? '完成区域后可留下你的地区记忆' : '还没有地区记忆'
+  }
+  openMemoryButton.hidden = !canLeave
+}
+
+function showCelebration(snapshot) {
+  if (!snapshot) return
+  const view = store.getView()
+  const label = regionLabelOf({ isoA2: view.isoA2, regionId: view.regionId })
+  const conqueror = snapshot.conqueror
+  celebrateTitle.textContent = `${label} 已被征服`
+  celebrateCopy.textContent = conqueror
+    ? `${conqueror.name || '玩家'} 完成了最后一格。`
+    : '这片区域完成了。'
+  celebrateEgg.textContent = countryEggOf(view.isoA2)
+  celebrateGate.hidden = false
+}
+
+function showNextLandmark() {
+  if (!landmarkGate.hidden) return
+  const landmark = landmarkQueue.shift()
+  if (!landmark) return
+  landmarkBadge.textContent = landmark.badge || '地标'
+  landmarkName.textContent = landmark.name || '无名地标'
+  landmarkDesc.textContent = landmark.description || ''
+  landmarkSource.textContent = landmark.source ? `来源：${landmark.source}` : ''
+  landmarkGate.hidden = false
+}
+
+function closeLandmark() {
+  landmarkGate.hidden = true
+  showNextLandmark()
+}
+
+function resetMemoryForm(snapshot) {
+  const view = store.getView()
+  memoryContext = { isoA2: view.isoA2, regionId: view.regionId }
+  memoryTitle.value = ''
+  memoryBodyInput.value = ''
+  memoryBadge.value = ''
+  memoryLng.value = ''
+  memoryLat.value = ''
+  memoryCellInput.value = ''
+  memoryAnchorMode.value = 'cell'
+  memoryCellField.hidden = false
+  memoryCoordField.hidden = true
+  memoryPickButton.hidden = false
+  memoryNote.hidden = true
+  memoryHint.textContent = snapshot && snapshot.memory
+    ? `已有记忆「${snapshot.memory.title}」，保存后将替换旧记忆，预制地标保留。`
+    : '每个区域只保留一条玩家记忆，新建会替换旧记忆，预制地标保留。'
+}
+
+function openMemoryEditor() {
+  const snapshot = store.getSnapshot()
+  if (!snapshot || !canLeaveMemory(snapshot)) {
+    showToast('完成区域且参与扫雷后才能留痕')
+    return
+  }
+  resetMemoryForm(snapshot)
+  memoryGate.hidden = false
+  memoryTitle.focus()
+}
+
+function closeMemoryEditor() {
+  memoryGate.hidden = true
+  pickMemoryCell = false
+}
+
+function memoryErrorText(error) {
+  const reason = (error && (error.reason || error.message)) || ''
+  if (reason === 'region-not-finished') return '区域完成后才能留痕'
+  if (reason === 'not-participant') return '只有参与扫雷的玩家可以留痕'
+  if (reason === 'not-operator') return '当前有其他玩家正在操作该区域'
+  if (reason === 'not-your-cell') return '只能选择我自己揭开的格子'
+  if (reason === 'invalid-memory-cell') return '经纬度需吸附到有效陆地格子'
+  if (reason === 'invalid-memory') return '标题、正文或徽章超出字数限制'
+  return '保存失败，请重试'
+}
+
+async function submitMemory(event) {
+  event.preventDefault()
+  if (!memoryContext) return
+  const title = memoryTitle.value.trim()
+  const body = memoryBodyInput.value.trim()
+  const badge = memoryBadge.value.trim()
+  memoryNote.hidden = true
+  if (!title) {
+    memoryNote.textContent = '标题不能为空'
+    memoryNote.hidden = false
+    return
+  }
+  if (Array.from(title).length > 36 || Array.from(body).length > 240 || Array.from(badge).length > 12) {
+    memoryNote.textContent = '标题最多 36 字，正文最多 240 字，徽章最多 12 字'
+    memoryNote.hidden = false
+    return
+  }
+  const payload = {
+    isoA2: memoryContext.isoA2,
+    regionId: memoryContext.regionId,
+    title,
+    body,
+    badge,
+  }
+  if (memoryAnchorMode.value === 'coord') {
+    const lng = Number(memoryLng.value)
+    const lat = Number(memoryLat.value)
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) {
+      memoryNote.textContent = '请输入有效的经纬度'
+      memoryNote.hidden = false
+      return
+    }
+    payload.lng = lng
+    payload.lat = lat
+  } else {
+    const cellIndex = Number(memoryCellInput.value)
+    if (!Number.isInteger(cellIndex) || cellIndex < 0) {
+      memoryNote.textContent = '请选择或输入一个我揭开的格子'
+      memoryNote.hidden = false
+      return
+    }
+    payload.cellIndex = cellIndex
+  }
+  const submit = document.querySelector('#memory-submit')
+  if (submit) submit.disabled = true
+  try {
+    await store.saveMemory(payload)
+    closeMemoryEditor()
+    showToast('地区记忆已保存')
+    renderBoard()
+  } catch (error) {
+    memoryNote.textContent = memoryErrorText(error)
+    memoryNote.hidden = false
+  } finally {
+    if (submit) submit.disabled = false
+  }
+}
+
 /* ---------- profile modal ---------- */
 
 function closeProfile() {
@@ -1219,7 +1554,7 @@ async function handlePrivacyToggle(toggle) {
 function renderMap() {
   const view = store.getView()
   if (view.name === VIEW.GLOBE) {
-    globe.render({ hoverIso })
+    globe.render({ hoverIso, conquests: collectConquests() })
   } else if (view.name === VIEW.COUNTRY) {
     country.render({ hoverCode })
   }
@@ -1235,6 +1570,7 @@ function renderBoard() {
     outlines: store.getOutlineCells(),
     imagery: true,
   })
+  renderRegionExtras(snapshot)
   renderRegionImagery()
   updateMapStatus()
   const state = camera.getState()
@@ -1306,7 +1642,22 @@ function syncView() {
     camera.resetView()
     const snapshot = store.getSnapshot()
     if (snapshot) seedInput.value = snapshot.seed
+    const tag = `${view.isoA2}:${view.regionId}`
+    if (tag !== currentRegionTag) {
+      currentRegionTag = tag
+      discoveredLandmarks.clear()
+      landmarkQueue.length = 0
+      if (snapshot && Array.isArray(snapshot.landmarks)) {
+        for (const landmark of snapshot.landmarks) {
+          if (landmark && landmark.discovered) discoveredLandmarks.add(landmark.id)
+        }
+      }
+    }
+    lastRegionStatus = snapshot ? snapshot.status : ''
   } else {
+    currentRegionTag = ''
+    lastRegionStatus = ''
+    regionStrip.hidden = true
     hoverCode = null
     if (view.name === VIEW.COUNTRY) viewHint.textContent = HINT_TEXT[VIEW.COUNTRY]
   }
@@ -1358,18 +1709,33 @@ function goBack() {
 
 /* ---------- board interaction ---------- */
 
-function afterBoardAction(result) {
+function afterBoardAction(result, cell) {
+  const snapshot = store.getSnapshot()
   renderBoard()
   renderHud()
   renderSidebar()
-  if (!result) return
-  const snapshot = store.getSnapshot()
-  if (result.hitMine && snapshot && snapshot.explodedIndex >= 0) {
-    renderer.playExplosion(snapshot.explodedIndex)
-    return
-  }
-  if (Array.isArray(result.cells) && result.cells.length > 0) {
+  if (result && result.hitMine && cell && snapshot) {
+    renderer.playExplosion(cell.row * snapshot.cols + cell.col)
+  } else if (result && Array.isArray(result.cells) && result.cells.length > 0) {
     renderer.playReveal(result.cells)
+  }
+  if (!result) return
+  if (leaderboardOpen) loadLeaderboard()
+  const status = snapshot ? snapshot.status : ''
+  const wasWon = lastRegionStatus === GAME_STATUS.WON
+  lastRegionStatus = status
+  if (!wasWon && status === GAME_STATUS.WON) showCelebration(snapshot)
+  if (snapshot && Array.isArray(snapshot.landmarks)) {
+    const fresh = []
+    for (const landmark of snapshot.landmarks) {
+      if (!landmark || !landmark.discovered || discoveredLandmarks.has(landmark.id)) continue
+      discoveredLandmarks.add(landmark.id)
+      fresh.push(landmark)
+    }
+    if (fresh.length > 0) {
+      landmarkQueue.push(...fresh)
+      showNextLandmark()
+    }
   }
 }
 
@@ -1409,7 +1775,7 @@ async function runAction(action, cell) {
       showActionFailure(result.reason)
       return
     }
-    afterBoardAction(action === 'flag' ? null : result)
+    afterBoardAction(action === 'flag' ? null : result, cell)
   } finally {
     actionPending = false
   }
@@ -1433,6 +1799,26 @@ function handleTap(cell) {
   if (!snapshot) return
   const index = cell.row * snapshot.cols + cell.col
   const now = performance.now()
+
+  if (pickMemoryCell) {
+    const me = store.getPlayer()
+    const owner = snapshot.operators ? snapshot.operators[index] : null
+    const mine = Boolean(
+      me &&
+        owner &&
+        owner.playerId === me.openId &&
+        (owner.action === 'reveal' || owner.action === 'chord') &&
+        snapshot.revealed[index] === 1,
+    )
+    if (!mine) {
+      showToast('只能选择我自己揭开的格子')
+      return
+    }
+    pickMemoryCell = false
+    memoryCellInput.value = String(index)
+    memoryGate.hidden = false
+    return
+  }
 
   if (
     !flagMode &&
@@ -1506,6 +1892,15 @@ function updateMapHover(event) {
   if (!isMapView()) return
   const view = store.getView()
   if (view.name === VIEW.GLOBE) {
+    const conquest = globe.hitTestConquest(event.clientX, event.clientY)
+    if (conquest) {
+      mapCanvas.classList.add('is-pointing')
+      if (hoverIso !== null) {
+        hoverIso = null
+        renderMap()
+      }
+      return
+    }
     const target = globe.hitTest(event.clientX, event.clientY)
     const iso = target ? target.isoA2 : null
     if (iso === hoverIso) return
@@ -1577,6 +1972,11 @@ function handleMapPointerUp(event) {
   if (gesture.moved) return
 
   if (gesture.view === VIEW.GLOBE) {
+    const conquest = globe.hitTestConquest(event.clientX, event.clientY)
+    if (conquest) {
+      openProfile(conquest.openId)
+      return
+    }
     const target = globe.hitTest(event.clientX, event.clientY)
     if (target) goCountry(target.isoA2)
     return
@@ -1673,6 +2073,42 @@ profileBody.addEventListener('click', (event) => {
   goRegion(regionButton.dataset.iso, regionButton.dataset.region)
 })
 
+openLeaderboardButton.addEventListener('click', openLeaderboard)
+leaderboardClose.addEventListener('click', closeLeaderboard)
+leaderboardGate.addEventListener('click', (event) => {
+  if (event.target === leaderboardGate) closeLeaderboard()
+})
+
+landmarkClose.addEventListener('click', closeLandmark)
+landmarkGate.addEventListener('click', (event) => {
+  if (event.target === landmarkGate) closeLandmark()
+})
+
+celebrateClose.addEventListener('click', () => {
+  celebrateGate.hidden = true
+})
+celebrateGate.addEventListener('click', (event) => {
+  if (event.target === celebrateGate) celebrateGate.hidden = true
+})
+
+openMemoryButton.addEventListener('click', openMemoryEditor)
+memoryClose.addEventListener('click', closeMemoryEditor)
+memoryGate.addEventListener('click', (event) => {
+  if (event.target === memoryGate) closeMemoryEditor()
+})
+memoryForm.addEventListener('submit', submitMemory)
+memoryPickButton.addEventListener('click', () => {
+  memoryGate.hidden = true
+  pickMemoryCell = true
+  showToast('请点击棋盘上我自己揭开的格子')
+})
+memoryAnchorMode.addEventListener('change', () => {
+  const coordinate = memoryAnchorMode.value === 'coord'
+  memoryCellField.hidden = coordinate
+  memoryCoordField.hidden = !coordinate
+  memoryPickButton.hidden = coordinate
+})
+
 filterBar.addEventListener('click', (event) => {
   const target = event.target
   if (!(target instanceof HTMLElement)) return
@@ -1689,6 +2125,27 @@ backButton.addEventListener('click', goBack)
 
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return
+  if (!leaderboardGate.hidden) {
+    closeLeaderboard()
+    return
+  }
+  if (!landmarkGate.hidden) {
+    closeLandmark()
+    return
+  }
+  if (!celebrateGate.hidden) {
+    celebrateGate.hidden = true
+    return
+  }
+  if (!memoryGate.hidden) {
+    closeMemoryEditor()
+    return
+  }
+  if (pickMemoryCell) {
+    pickMemoryCell = false
+    memoryGate.hidden = false
+    return
+  }
   if (!profileGate.hidden) {
     closeProfile()
     return

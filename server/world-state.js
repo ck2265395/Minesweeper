@@ -5,8 +5,16 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
-export const WORLD_STATE_VERSION = 1
+export const WORLD_STATE_VERSION = 2
+export const ACTION_HISTORY_LIMIT = 60
 const ACTION_RETENTION_MS = 24 * 60 * 60 * 1000
+
+function trimHistory(list) {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((entry) => entry && typeof entry === 'object' && typeof entry.actionId === 'string')
+    .slice(-ACTION_HISTORY_LIMIT)
+}
 
 function emptyState() {
   return {
@@ -18,6 +26,26 @@ function emptyState() {
     sessions: {},
     actions: {},
   }
+}
+
+function migrateState(value) {
+  value.users = value.users || {}
+  for (const player of Object.values(value.players || {})) {
+    if (!player || typeof player !== 'object') continue
+    player.actionHistory = trimHistory(player.actionHistory)
+    player.bestByRegion = player.bestByRegion || {}
+    player.lastActionByRegion = player.lastActionByRegion || {}
+    if (typeof player.publicProfile !== 'boolean') player.publicProfile = true
+  }
+  for (const record of Object.values(value.regions || {})) {
+    if (!record || typeof record !== 'object') continue
+    record.operators = record.operators || {}
+    if (!('conqueror' in record)) record.conqueror = null
+    if (!('memory' in record)) record.memory = null
+    if (!Number.isFinite(record.lastSweptAt)) record.lastSweptAt = 0
+  }
+  value.version = WORLD_STATE_VERSION
+  return value
 }
 
 function normalizePlayer(profile, at) {
@@ -35,6 +63,7 @@ function normalizePlayer(profile, at) {
     flagToggles: 0,
     bestByRegion: {},
     lastActionByRegion: {},
+    actionHistory: [],
     publicProfile: true,
   }
 }
@@ -53,13 +82,18 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     for (const [actionId, at] of Object.entries(state.actions)) {
       if (!Number.isFinite(at) || current - at > ACTION_RETENTION_MS) delete state.actions[actionId]
     }
+    for (const player of Object.values(state.players || {})) {
+      if (player && Array.isArray(player.actionHistory) && player.actionHistory.length > ACTION_HISTORY_LIMIT) {
+        player.actionHistory = player.actionHistory.slice(-ACTION_HISTORY_LIMIT)
+      }
+    }
   }
 
   function isUsable(value) {
     return (
       value &&
       typeof value === 'object' &&
-      value.version === WORLD_STATE_VERSION &&
+      (value.version === 1 || value.version === WORLD_STATE_VERSION) &&
       value.players &&
       value.regions &&
       value.sessions &&
@@ -90,7 +124,7 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
         state = emptyState()
         return state
       }
-      state = parsed
+      state = migrateState(parsed)
       // Files created before email accounts existed simply gain an empty map.
       state.users = state.users || {}
       prune()
@@ -162,6 +196,7 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     if (countLogin) existing.lastLoginAt = at
     existing.bestByRegion = existing.bestByRegion || {}
     existing.lastActionByRegion = existing.lastActionByRegion || {}
+    existing.actionHistory = trimHistory(existing.actionHistory)
     if (!Number.isFinite(existing.wins)) existing.wins = 0
     if (!Number.isFinite(existing.reveals)) existing.reveals = 0
     if (!Number.isFinite(existing.hits)) existing.hits = 0

@@ -194,6 +194,7 @@ export function createStore({ world, clientId = '' }) {
       revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
       bestMs,
       operator,
+      conqueror: record ? record.conqueror || null : null,
       operatorMine: Boolean(operator && player && operator.openId === player.openId),
       updatedAt: record ? record.updatedAt : null,
     }
@@ -247,6 +248,8 @@ export function createStore({ world, clientId = '' }) {
       revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
       bestMs: existing.bestMs === undefined ? null : existing.bestMs,
       operator: payload.operator || null,
+      conqueror: payload.conqueror || existing.conqueror || null,
+      center: payload.center || existing.center || null,
       updatedAt: payload.updatedAt,
     }
   }
@@ -594,5 +597,17 @@ export function createStore({ world, clientId = '' }) {
       return sendAction('flag', row, col)
     },
     resetGame,
+    getWorldRegions() {
+      return worldRegions
+    },
+    fetchLeaderboard() {
+      return requestJson('/api/leaderboard')
+    },
+    async saveMemory(payload) {
+      const data = await postJson('/api/memory', payload)
+      if (current && data && data.memory) current.memory = data.memory
+      if (view.name === VIEW.REGION) refreshCurrentGame().catch(() => {})
+      return data ? data.memory : null
+    },
   }
 }

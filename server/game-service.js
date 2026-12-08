@@ -12,6 +12,13 @@ import {
   reveal,
   toggleFlag,
 } from '../public/js/state.js'
+import { isSolved } from '../public/js/rules.js'
+import {
+  landmarksForRegion,
+  projectToCell,
+  snapToLand,
+} from '../public/js/landmarks.js'
+import { ACTION_HISTORY_LIMIT } from './world-state.js'
 import { defaultMineCount, defaultSeed } from './region-data.js'
 
 const ACTIONS = new Set(['reveal', 'flag', 'chord'])
@@ -21,9 +28,23 @@ const NAME_MAX_LENGTH = 24
 const AVATAR_DATA_URL = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/
 const AVATAR_MAX_LENGTH = 200 * 1024
 const FINISHED = new Set([GAME_STATUS.WON, GAME_STATUS.LOST])
+const REVEAL_ACTIONS = new Set(['reveal', 'chord'])
+const ROLLBACK_ACTION_LIMIT = 5
+const HIT_PENALTY = 20
+const WIN_BONUS = 50
+const MEMORY_TITLE_MAX = 36
+const MEMORY_BODY_MAX = 240
+const MEMORY_BADGE_MAX = 12
+const GUEST_OPEN_ID = 'guest'
 
 function keyOf(isoA2, regionId) {
   return `${isoA2}:${regionId}`
+}
+
+function gridCenter(grid) {
+  const bbox = grid && Array.isArray(grid.bboxDeg) ? grid.bboxDeg : null
+  if (!bbox || bbox.length < 4) return null
+  return [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2]
 }
 
 function collectIndices(flags) {
@@ -37,6 +58,102 @@ function collectIndices(flags) {
 
 function fail(status, reason) {
   return { ok: false, status, reason }
+}
+
+function charCount(text) {
+  return Array.from(text).length
+}
+
+function readMemoryText(value, max, { required = false } = {}) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (required && !text) return { ok: false }
+  if (charCount(text) > max) return { ok: false }
+  return { ok: true, text }
+}
+
+function landmarkCells(isoA2, regionId, regionData) {
+  return landmarksForRegion(isoA2, regionId, regionData.grid, regionData.mask)
+}
+
+function countContributed(record, openId) {
+  let count = 0
+  for (const entry of Object.values(record.operators || {})) {
+    if (entry && entry.playerId === openId && REVEAL_ACTIONS.has(entry.action)) count += 1
+  }
+  return count
+}
+
+// Removes the current action's cells plus the player's most recent successful
+// actions in this region, keeping every cell still owned by someone else. Flags
+// in the region are cleared, then the finish state is recomputed from the board.
+function rollbackOnHit({ record, game, playerOpenId, playerRecord, actionId, key, at }) {
+  function removeCells(predicate) {
+    let removed = 0
+    for (const cellIndex of Object.keys(record.operators)) {
+      const entry = record.operators[cellIndex]
+      if (!entry || !game.revealed[cellIndex]) continue
+      if (!predicate(entry)) continue
+      game.revealed[cellIndex] = 0
+      delete record.operators[cellIndex]
+      removed += 1
+    }
+    return removed
+  }
+
+  const currentRemoved = removeCells(
+    (entry) => entry.playerId === playerOpenId && entry.actionId === actionId,
+  )
+
+  const history = Array.isArray(playerRecord.actionHistory) ? playerRecord.actionHistory : []
+  const candidates = history.filter((entry) => entry && entry.key === key).slice(-ROLLBACK_ACTION_LIMIT)
+  const usedActionIds = new Set()
+  let historyRemoved = 0
+  for (const entry of candidates) {
+    const removed = removeCells(
+      (op) => op.playerId === playerOpenId && op.actionId === entry.actionId,
+    )
+    historyRemoved += removed
+    usedActionIds.add(entry.actionId)
+  }
+  playerRecord.actionHistory = history.filter(
+    (entry) => !usedActionIds.has(entry && entry.actionId),
+  )
+
+  let clearedFlags = 0
+  for (let index = 0; index < game.flagged.length; index += 1) {
+    if (!game.flagged[index]) continue
+    game.flagged[index] = 0
+    clearedFlags += 1
+    const operator = record.operators[index]
+    if (operator && (operator.action === 'flag' || operator.action === 'unflag')) {
+      delete record.operators[index]
+    }
+  }
+  game.flagsUsed = 0
+
+  const totalRemoved = currentRemoved + historyRemoved
+  game.revealedCount = Math.max(0, game.revealedCount - totalRemoved)
+  game.gainedTotal = Math.max(0, game.gainedTotal - historyRemoved)
+  playerRecord.reveals = Math.max(0, (Number(playerRecord.reveals) || 0) - historyRemoved)
+
+  game.explodedIndex = -1
+  const solved = isSolved({
+    rows: game.rows,
+    cols: game.cols,
+    mines: game.mines,
+    revealed: game.revealed,
+    mask: game.mask,
+  })
+  game.status = solved ? GAME_STATUS.WON : GAME_STATUS.PLAYING
+  game.endedAt = solved ? at : null
+
+  return { removed: totalRemoved, historyRemoved, clearedFlags }
+}
+
+function rememberSuccess(playerRecord, entry) {
+  const history = Array.isArray(playerRecord.actionHistory) ? playerRecord.actionHistory : []
+  history.push(entry)
+  playerRecord.actionHistory = history.slice(-ACTION_HISTORY_LIMIT)
 }
 
 export function createGameService({
@@ -57,13 +174,72 @@ export function createGameService({
     const wins = Number(record.wins) || 0
     const reveals = Number(record.reveals) || 0
     const hits = Number(record.hits) || 0
-    return Math.max(0, wins * 50 + reveals - hits * 5)
+    return Math.max(0, wins * WIN_BONUS + reveals - hits * HIT_PENALTY)
+  }
+
+  function comparePlayers(a, b) {
+    const scoreDelta = scoreOf(b) - scoreOf(a)
+    if (scoreDelta !== 0) return scoreDelta
+    const revealDelta = (Number(b.reveals) || 0) - (Number(a.reveals) || 0)
+    if (revealDelta !== 0) return revealDelta
+    return String(a.openId).localeCompare(String(b.openId))
   }
 
   function rankOf(openId) {
-    const ranked = Object.values(store.state.players).sort((a, b) => scoreOf(b) - scoreOf(a))
+    const ranked = Object.values(store.state.players).sort(comparePlayers)
     const index = ranked.findIndex((item) => item.openId === openId)
     return index < 0 ? null : index + 1
+  }
+
+  // Older won regions have no conqueror snapshot; reconstruct it from the cell
+  // operators so the honour display never stays empty.
+  function conquerorOf(record) {
+    if (!record || record.status !== GAME_STATUS.WON) return null
+    if (record.conqueror && record.conqueror.openId) return record.conqueror
+    const counts = new Map()
+    for (const entry of Object.values(record.operators || {})) {
+      if (!entry || !REVEAL_ACTIONS.has(entry.action)) continue
+      counts.set(entry.playerId, (counts.get(entry.playerId) || 0) + 1)
+    }
+    let bestId = null
+    let bestCount = 0
+    for (const [openId, count] of counts) {
+      if (count > bestCount) {
+        bestId = openId
+        bestCount = count
+      }
+    }
+    if (!bestId) return null
+    const profile = store.state.players[bestId]
+    record.conqueror = {
+      openId: bestId,
+      name: profile ? profile.name : '玩家',
+      avatarUrl: profile ? profile.avatarUrl || '' : '',
+      at: Number(record.endedAt) || Number(record.updatedAt) || now(),
+      inferred: true,
+    }
+    store.touch()
+    return record.conqueror
+  }
+
+  function operatorProfiles(operators) {
+    const profiles = {}
+    for (const entry of Object.values(operators || {})) {
+      if (!entry || !entry.playerId || profiles[entry.playerId]) continue
+      const player = store.state.players[entry.playerId]
+      profiles[entry.playerId] = {
+        name: player ? player.name : '玩家',
+        avatarUrl: player ? player.avatarUrl || '' : '',
+      }
+    }
+    return profiles
+  }
+
+  function displayLandmarks(isoA2, regionId, regionData, game) {
+    return landmarkCells(isoA2, regionId, regionData).map((landmark) => ({
+      ...landmark,
+      discovered: game.revealed[landmark.cellIndex] === 1,
+    }))
   }
 
   function ownerInfo(key) {
@@ -83,12 +259,14 @@ export function createGameService({
       cols: regionData.grid.cols,
       mineCount: defaultMineCount(regionData.landCells),
       seed: seed || defaultSeed(isoA2, regionId),
+      safeCells: landmarkCells(isoA2, regionId, regionData).map((landmark) => landmark.cellIndex),
       mask: regionData.mask,
     })
   }
 
   function restoreGame(record, regionData) {
-    const game = importGame(record.game, now(), { mask: regionData.mask })
+    const savedSafeCells = record.game && Array.isArray(record.game.safeCells) ? record.game.safeCells : []
+    const game = importGame(record.game, now(), { mask: regionData.mask, safeCells: savedSafeCells })
     game.startedAt = Number.isFinite(record.startedAt) ? record.startedAt : null
     game.endedAt = Number.isFinite(record.endedAt) ? record.endedAt : null
     if (game.status === GAME_STATUS.READY) {
@@ -120,6 +298,7 @@ export function createGameService({
         if (snapshot.revealed[index]) adjacent[index] = snapshot.adjacent[index]
       }
     }
+    const operators = record ? record.operators || {} : {}
     return {
       isoA2,
       regionId,
@@ -143,8 +322,13 @@ export function createGameService({
       startedAt: game.startedAt,
       endedAt: game.endedAt,
       serverTime: at,
-      operators: record ? record.operators || {} : {},
+      operators,
+      profiles: operatorProfiles(operators),
       operator: ownerInfo(keyOf(isoA2, regionId)),
+      conqueror: record ? conquerorOf(record) : null,
+      memory: record ? record.memory || null : null,
+      landmarks: displayLandmarks(isoA2, regionId, regionData, game),
+      lastSweptAt: record ? Number(record.lastSweptAt) || 0 : 0,
       updatedAt: record ? record.updatedAt : at,
     }
   }
@@ -201,6 +385,7 @@ export function createGameService({
     const { record: existingRecord, game } = loadGame(key, regionData, isoA2, regionId)
     if (FINISHED.has(game.status)) return fail(409, 'finished')
 
+    const beforeStatus = game.status
     let outcome
     let affected
     if (action === 'reveal') {
@@ -225,6 +410,7 @@ export function createGameService({
     const record = existingRecord || {
       isoA2,
       regionId,
+      center: gridCenter(regionData.grid),
       seed: game.seed,
       mineCount: game.mineCount,
       landCells: regionData.landCells,
@@ -236,6 +422,9 @@ export function createGameService({
       operators: {},
       bestMs: null,
       winnerOpenId: null,
+      conqueror: null,
+      memory: null,
+      lastSweptAt: 0,
       createdAt: at,
       updatedAt: at,
     }
@@ -246,21 +435,52 @@ export function createGameService({
     }
     if (action === 'flag') {
       record.operators[index] = { ...operator, action: outcome.flagged ? 'flag' : 'unflag' }
+      playerRecord.flagToggles = (playerRecord.flagToggles || 0) + 1
     }
-
-    if (outcome.gained > 0) playerRecord.reveals = (playerRecord.reveals || 0) + outcome.gained
-    if (outcome.hitMine) playerRecord.hits = (playerRecord.hits || 0) + 1
-    if (action === 'flag') playerRecord.flagToggles = (playerRecord.flagToggles || 0) + 1
     playerRecord.lastActionByRegion = playerRecord.lastActionByRegion || {}
     playerRecord.lastActionByRegion[key] = at
+    record.lastSweptAt = at
 
-    if (game.status === GAME_STATUS.WON) {
+    let rollback = null
+    if (REVEAL_ACTIONS.has(action)) {
+      if (outcome.hitMine) {
+        playerRecord.hits = (playerRecord.hits || 0) + 1
+        rollback = rollbackOnHit({
+          record,
+          game,
+          playerOpenId: player.openId,
+          playerRecord,
+          actionId,
+          key,
+          at,
+        })
+      } else if (outcome.gained > 0) {
+        playerRecord.reveals = (playerRecord.reveals || 0) + outcome.gained
+        rememberSuccess(playerRecord, {
+          actionId,
+          isoA2,
+          regionId,
+          key,
+          cells: affected.slice(),
+          gained: outcome.gained,
+          at,
+        })
+      }
+    }
+
+    if (game.status === GAME_STATUS.WON && beforeStatus !== GAME_STATUS.WON) {
       const elapsed = Math.max(0, (game.endedAt || at) - (game.startedAt || at))
       record.bestMs = record.bestMs === null ? elapsed : Math.min(record.bestMs, elapsed)
       record.winnerOpenId = player.openId
       const best = playerRecord.bestByRegion[key]
       playerRecord.bestByRegion[key] = best === undefined ? elapsed : Math.min(best, elapsed)
       playerRecord.wins = (playerRecord.wins || 0) + 1
+      record.conqueror = {
+        openId: player.openId,
+        name: playerRecord.name,
+        avatarUrl: playerRecord.avatarUrl || '',
+        at: game.endedAt || at,
+      }
     }
 
     record.game = exportGame(game, at)
@@ -284,8 +504,10 @@ export function createGameService({
         cells: affected,
         gained: outcome.gained || 0,
         hitMine: Boolean(outcome.hitMine),
+        rolledBack: rollback ? rollback.removed : 0,
+        clearedFlags: rollback ? rollback.clearedFlags : 0,
         flagged: action === 'flag' ? Boolean(outcome.flagged) : undefined,
-        flagsUsed: outcome.flagsUsed,
+        flagsUsed: game.flagsUsed,
         status: game.status,
       },
       snapshot: displaySnapshot(record, game, regionData, isoA2, regionId, at),
@@ -323,6 +545,9 @@ export function createGameService({
         bestMs: Number.isFinite(record.bestMs) ? record.bestMs : null,
         updatedAt: record.updatedAt,
         operator: ownerInfo(key),
+        conqueror: conquerorOf(record),
+        center: Array.isArray(record.center) ? record.center : null,
+        lastSweptAt: Number(record.lastSweptAt) || 0,
       }
     }
     return {
@@ -469,6 +694,115 @@ export function createGameService({
     return { ok: true, player: publicPlayer(record) }
   }
 
+  function getLeaderboard(viewer) {
+    const onlineSet = new Set(presence ? presence.online().map((entry) => entry.openId) : [])
+    const list = Object.values(store.state.players)
+      .filter((record) => record && record.openId && record.openId !== GUEST_OPEN_ID)
+      .sort(comparePlayers)
+      .map((record, index) => ({
+        rank: index + 1,
+        openId: record.openId,
+        name: record.name,
+        avatarUrl: record.avatarUrl || '',
+        reveals: Number(record.reveals) || 0,
+        hits: Number(record.hits) || 0,
+        score: scoreOf(record),
+        online: onlineSet.has(record.openId),
+        isMe: Boolean(viewer && viewer.openId === record.openId),
+      }))
+    return {
+      updatedAt: store.state.updatedAt,
+      total: list.length,
+      list,
+    }
+  }
+
+  // "Leaving a mark" is allowed only for a finished region and only for players
+  // who actually swept cells there. The anchor is either one of the player's own
+  // revealed cells, or the land cell nearest to a supplied coordinate.
+  async function saveMemory({
+    player,
+    isoA2,
+    regionId,
+    title,
+    body,
+    badge,
+    cellIndex,
+    lng,
+    lat,
+  }) {
+    if (!player || !player.openId) return fail(401, 'login-required')
+    const regionData = await regionLoader.getRegion(isoA2, regionId)
+    if (!regionData) return fail(404, 'unknown-region')
+    const key = keyOf(isoA2, regionId)
+    const record = store.state.regions[key]
+    if (!record || record.status !== GAME_STATUS.WON) return fail(409, 'region-not-finished')
+
+    const owner = presence ? presence.operatorOf(key) : null
+    if (owner && owner.openId !== player.openId) return fail(403, 'not-operator')
+    if (countContributed(record, player.openId) === 0) return fail(403, 'not-participant')
+
+    const titleValue = readMemoryText(title, MEMORY_TITLE_MAX, { required: true })
+    const bodyValue = readMemoryText(body, MEMORY_BODY_MAX)
+    const badgeValue = readMemoryText(badge, MEMORY_BADGE_MAX)
+    if (!titleValue.ok || !bodyValue.ok || !badgeValue.ok) return fail(400, 'invalid-memory')
+
+    const rows = regionData.grid.rows
+    const cols = regionData.grid.cols
+    let anchor = null
+
+    if (Number.isInteger(cellIndex)) {
+      const row = Math.floor(cellIndex / cols)
+      const col = cellIndex % cols
+      if (cellIndex < 0 || cellIndex >= rows * cols) return fail(400, 'invalid-memory-cell')
+      if (regionData.mask[cellIndex] !== 1) return fail(400, 'invalid-memory-cell')
+      const operator = record.operators[cellIndex]
+      if (
+        !operator ||
+        operator.playerId !== player.openId ||
+        !REVEAL_ACTIONS.has(operator.action)
+      ) {
+        return fail(403, 'not-your-cell')
+      }
+      anchor = { row, col, cellIndex }
+    } else if (Number.isFinite(lng) && Number.isFinite(lat)) {
+      const projected = projectToCell(regionData.grid, isoA2, lng, lat)
+      if (!projected) return fail(400, 'invalid-memory-cell')
+      const taken = new Set(
+        landmarkCells(isoA2, regionId, regionData).map((landmark) => landmark.cellIndex),
+      )
+      const snapped = snapToLand({
+        mask: regionData.mask,
+        rows,
+        cols,
+        row: Math.min(rows - 1, Math.max(0, projected.row)),
+        col: Math.min(cols - 1, Math.max(0, projected.col)),
+        taken,
+      })
+      if (!snapped) return fail(400, 'invalid-memory-cell')
+      anchor = { row: snapped.row, col: snapped.col, cellIndex: snapped.index }
+    } else {
+      return fail(400, 'invalid-memory-cell')
+    }
+
+    const playerRecord = store.ensurePlayer(player)
+    record.memory = {
+      openId: player.openId,
+      name: playerRecord.name,
+      avatarUrl: playerRecord.avatarUrl || '',
+      title: titleValue.text,
+      body: bodyValue.text,
+      badge: badgeValue.text,
+      cellIndex: anchor.cellIndex,
+      row: anchor.row,
+      col: anchor.col,
+      at: now(),
+    }
+    record.updatedAt = record.updatedAt || now()
+    store.touch()
+    return { ok: true, memory: record.memory }
+  }
+
   function publicPlayer(playerRecord) {
     return {
       openId: playerRecord.openId,
@@ -497,6 +831,8 @@ export function createGameService({
     getProfile,
     updateSettings,
     updateProfile,
+    getLeaderboard,
+    saveMemory,
     isAdmin,
     publicPlayer,
   }
