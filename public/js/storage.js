@@ -131,3 +131,12 @@ export function loadWheelMode() {
 export function saveWheelMode(mode) {
   writeData('wheel-mode', mode === 'pan' ? 'pan' : 'zoom', { immediate: true })
 }
+
+export function loadSoundEnabled() {
+  const stored = readData('sound-enabled')
+  return stored !== false
+}
+
+export function saveSoundEnabled(enabled) {
+  writeData('sound-enabled', Boolean(enabled), { immediate: true })
+}

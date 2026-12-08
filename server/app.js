@@ -33,9 +33,21 @@ export function createApp({
   store,
   gameService,
   presence = null,
+  shared = null,
+  realtime = null,
   logger = console,
 }) {
-  const api = createApiRouter({ config, session, emailAuth, store, gameService, presence, logger })
+  const api = createApiRouter({
+    config,
+    session,
+    emailAuth,
+    store,
+    gameService,
+    presence,
+    shared,
+    realtime,
+    logger,
+  })
 
   return async function handleRequest(request, response) {
     if ((request.url || '').startsWith('/api/')) {

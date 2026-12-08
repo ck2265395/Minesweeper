@@ -61,6 +61,7 @@
           <button type="button" class="back-button" id="back-button" aria-label="返回上一级" hidden>←</button>
           <nav class="breadcrumb" id="breadcrumb" aria-label="当前位置"></nav>
           <div class="hud" id="hud"></div>
+          <button type="button" class="admin-reset" id="reset-all" hidden>重置全部</button>
           <div class="auth-bar" id="auth-bar" aria-label="账号"></div>
         </header>
 
@@ -74,6 +75,7 @@
               <button type="button" data-light="night" class="is-active">夜间</button>
               <button type="button" data-light="auto">实时</button>
             </div>
+            <button type="button" class="solar-toggle" id="solar-toggle">太阳系</button>
             <p class="map-status" id="map-status" role="status" aria-live="polite" hidden></p>
             <div class="role-banner" id="role-banner" hidden>
               <span class="role-tag" id="role-tag">观战</span>
@@ -81,6 +83,22 @@
               <button type="button" class="button ghost role-takeover" id="role-takeover" hidden>接管操作</button>
             </div>
             <div class="toast" id="toast" role="status" aria-live="polite"></div>
+            <section class="live-feed" id="live-feed" aria-label="扫雷实况">
+              <header class="live-feed-head">
+                <span class="live-feed-count" id="live-feed-count">0</span>
+                <h2 class="live-feed-title">扫雷实况</h2>
+                <button
+                  type="button"
+                  class="live-feed-toggle"
+                  id="live-feed-toggle"
+                  aria-expanded="true"
+                >
+                  收起
+                </button>
+              </header>
+              <div class="live-feed-list" id="live-feed-list"></div>
+              <p class="live-feed-empty" id="live-feed-empty">暂无实况</p>
+            </section>
           </div>
 
           <section class="region-strip" id="region-strip" hidden>
@@ -98,6 +116,9 @@
             <button type="button" class="tool-button toggle" id="flag-mode" aria-pressed="false">
               <i class="flag-dot" aria-hidden="true"></i>
               插旗模式
+            </button>
+            <button type="button" class="tool-button toggle is-active" id="sound-toggle" aria-pressed="true">
+              音效 · 开
             </button>
             <label class="wheel-setting" for="wheel-mode">
               <span>滚轮</span>
@@ -284,6 +305,6 @@
       </form>
     </div>
 
-    <script type="module" src="./js/main.js?v=42"></script>
+    <script type="module" src="./js/main.js?v=43"></script>
   </body>
 </html>

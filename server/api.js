@@ -79,8 +79,34 @@ export function createApiRouter({
   store,
   gameService,
   presence = null,
+  shared = null,
+  realtime = null,
   logger = console,
 }) {
+  // Every world mutation runs through the shared write lock so cross-instance
+  // commits are serialised and each one is published as a sequenced delta.
+  async function beginShared() {
+    if (!shared) return { ok: true, token: null }
+    return shared.beginWrite()
+  }
+
+  async function publish(token, patch, extra = {}) {
+    if (!patch) {
+      if (shared) await shared.abort(token)
+      return null
+    }
+    if (!shared) return null
+    let event = null
+    try {
+      event = await shared.commit(token, { ...patch, ...extra })
+    } catch (error) {
+      logger.error('[api] shared commit failed', error)
+      return null
+    }
+    if (event && event.conflict) return event
+    if (event && realtime) realtime.broadcast('delta', event)
+    return event
+  }
   function currentSession(request) {
     if (!config.authEnabled) return GUEST_SESSION
     const payload = session.readSession(request.headers.cookie)
@@ -189,16 +215,33 @@ export function createApiRouter({
     const player = currentPlayer(request)
     if (!player) return fail(response, 401, 'login-required')
     const body = await readJson(request)
-    const result = await gameService.applyAction({
-      player,
-      isoA2: body.isoA2,
-      regionId: body.regionId,
-      action: body.action,
-      row: body.row,
-      col: body.col,
-      actionId: body.actionId,
-    })
-    if (!result.ok) return fail(response, result.status || 409, result.reason || 'rejected')
+    const begin = await beginShared()
+    if (!begin.ok) return fail(response, begin.status || 503, begin.reason || 'world-busy')
+    let result
+    try {
+      result = await gameService.applyAction({
+        player,
+        isoA2: body.isoA2,
+        regionId: body.regionId,
+        action: body.action,
+        row: body.row,
+        col: body.col,
+        actionId: body.actionId,
+      })
+    } catch (error) {
+      await (shared ? shared.abort(begin.token) : null)
+      throw error
+    }
+    if (!result.ok) {
+      await (shared ? shared.abort(begin.token) : null)
+      return fail(response, result.status || 409, result.reason || 'rejected')
+    }
+    if (result.replayed) {
+      await (shared ? shared.abort(begin.token) : null)
+    } else {
+      const event = await publish(begin.token, result.patch, { feed: result.feed || [] })
+      if (event && event.conflict) return fail(response, 409, 'conflict')
+    }
     ok(response, {
       replayed: result.replayed === true,
       result: result.result,
@@ -207,19 +250,57 @@ export function createApiRouter({
     })
   }
 
+  // Full reset is reserved for administrators. Server-side checks make the
+  // button irrelevant for ordinary players.
+  async function handleResetAll(request, response) {
+    if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
+    const player = currentPlayer(request)
+    if (!player) return fail(response, 401, 'login-required')
+    if (!gameService.isAdmin(player)) return fail(response, 403, 'admin-required')
+    const begin = await beginShared()
+    if (!begin.ok) return fail(response, begin.status || 503, begin.reason || 'world-busy')
+    let result
+    try {
+      result = await gameService.resetAll({ player })
+    } catch (error) {
+      await (shared ? shared.abort(begin.token) : null)
+      throw error
+    }
+    if (!result.ok) {
+      await (shared ? shared.abort(begin.token) : null)
+      return fail(response, result.status || 400, result.reason || 'reset-failed')
+    }
+    const event = await publish(begin.token, result.patch)
+    if (event && event.conflict) return fail(response, 409, 'conflict')
+    ok(response, { reset: true, at: result.at, player: gameService.publicPlayer(player) })
+  }
+
   async function handleReset(request, response) {
     if (request.method !== 'POST') return fail(response, 405, 'method-not-allowed')
     const player = currentPlayer(request)
     if (!player) return fail(response, 401, 'login-required')
     if (!gameService.isAdmin(player)) return fail(response, 403, 'admin-required')
     const body = await readJson(request)
-    const result = await gameService.resetRegion({
-      player,
-      isoA2: body.isoA2,
-      regionId: body.regionId,
-      seed: body.seed,
-    })
-    if (!result.ok) return fail(response, result.status || 400, result.reason || 'reset-failed')
+    const begin = await beginShared()
+    if (!begin.ok) return fail(response, begin.status || 503, begin.reason || 'world-busy')
+    let result
+    try {
+      result = await gameService.resetRegion({
+        player,
+        isoA2: body.isoA2,
+        regionId: body.regionId,
+        seed: body.seed,
+      })
+    } catch (error) {
+      await (shared ? shared.abort(begin.token) : null)
+      throw error
+    }
+    if (!result.ok) {
+      await (shared ? shared.abort(begin.token) : null)
+      return fail(response, result.status || 400, result.reason || 'reset-failed')
+    }
+    const event = await publish(begin.token, result.patch)
+    if (event && event.conflict) return fail(response, 409, 'conflict')
     ok(response, { snapshot: result.snapshot })
   }
 
@@ -308,8 +389,14 @@ export function createApiRouter({
     const player = currentPlayer(request)
     if (!player) return fail(response, 401, 'login-required')
     const body = await readJson(request)
+    const begin = await beginShared()
+    if (!begin.ok) return fail(response, begin.status || 503, begin.reason || 'world-busy')
     const result = gameService.updateSettings({ player, publicProfile: body.publicProfile })
-    if (!result.ok) return fail(response, result.status || 400, result.reason || 'update-failed')
+    if (!result.ok) {
+      await (shared ? shared.abort(begin.token) : null)
+      return fail(response, result.status || 400, result.reason || 'update-failed')
+    }
+    await publish(begin.token, result.patch)
     ok(response, { player: result.player })
   }
 
@@ -318,12 +405,18 @@ export function createApiRouter({
     const player = currentPlayer(request)
     if (!player) return fail(response, 401, 'login-required')
     const body = await readJson(request, PROFILE_BODY_LIMIT)
+    const begin = await beginShared()
+    if (!begin.ok) return fail(response, begin.status || 503, begin.reason || 'world-busy')
     const result = gameService.updateProfile({
       player,
       name: body.name,
       avatarUrl: body.avatarUrl,
     })
-    if (!result.ok) return fail(response, result.status || 400, result.reason || 'update-failed')
+    if (!result.ok) {
+      await (shared ? shared.abort(begin.token) : null)
+      return fail(response, result.status || 400, result.reason || 'update-failed')
+    }
+    await publish(begin.token, result.patch)
     ok(response, { player: result.player })
   }
 
@@ -337,19 +430,47 @@ export function createApiRouter({
     const player = currentPlayer(request)
     if (!player) return fail(response, 401, 'login-required')
     const body = await readJson(request)
-    const result = await gameService.saveMemory({
-      player,
-      isoA2: body.isoA2,
-      regionId: body.regionId,
-      title: body.title,
-      body: body.body,
-      badge: body.badge,
-      cellIndex: body.cellIndex,
-      lng: body.lng,
-      lat: body.lat,
-    })
-    if (!result.ok) return fail(response, result.status || 400, result.reason || 'memory-failed')
+    const begin = await beginShared()
+    if (!begin.ok) return fail(response, begin.status || 503, begin.reason || 'world-busy')
+    let result
+    try {
+      result = await gameService.saveMemory({
+        player,
+        isoA2: body.isoA2,
+        regionId: body.regionId,
+        title: body.title,
+        body: body.body,
+        badge: body.badge,
+        cellIndex: body.cellIndex,
+        lng: body.lng,
+        lat: body.lat,
+      })
+    } catch (error) {
+      await (shared ? shared.abort(begin.token) : null)
+      throw error
+    }
+    if (!result.ok) {
+      await (shared ? shared.abort(begin.token) : null)
+      return fail(response, result.status || 400, result.reason || 'memory-failed')
+    }
+    await publish(begin.token, result.patch)
     ok(response, { memory: result.memory })
+  }
+
+  function handleFeed(request, response) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    const limit = Number(new URL(request.url || '/', 'http://localhost').searchParams.get('limit'))
+    ok(response, { feed: gameService.getFeed(limit || 1000) })
+  }
+
+  function handleEvents(request, response) {
+    if (request.method !== 'GET') return fail(response, 405, 'method-not-allowed')
+    if (!realtime) {
+      fail(response, 503, 'realtime-unavailable')
+      return
+    }
+    const player = currentPlayer(request)
+    realtime.attach(request, response, { openId: player ? player.openId : '' })
   }
 
   async function handle(request, response) {
@@ -364,7 +485,10 @@ export function createApiRouter({
       if (pathname === '/api/auth/email/register') return await handleRegister(request, response)
       if (pathname === '/api/auth/email/login') return await handleLogin(request, response)
       if (pathname === '/api/actions') return await handleAction(request, response)
+      if (pathname === '/api/events') return handleEvents(request, response)
+      if (pathname === '/api/feed') return handleFeed(request, response)
       if (pathname === '/api/admin/reset') return await handleReset(request, response)
+      if (pathname === '/api/admin/reset-all') return await handleResetAll(request, response)
       if (pathname === '/api/presence') return handlePresence(request, response)
       if (pathname === '/api/presence/heartbeat') return await handleHeartbeat(request, response)
       if (pathname === '/api/presence/leave') return await handlePresenceLeave(request, response)

@@ -7,6 +7,7 @@ import path from 'node:path'
 
 export const WORLD_STATE_VERSION = 2
 export const ACTION_HISTORY_LIMIT = 60
+export const FEED_LIMIT = 1500
 const ACTION_RETENTION_MS = 24 * 60 * 60 * 1000
 
 function trimHistory(list) {
@@ -20,16 +21,24 @@ function emptyState() {
   return {
     version: WORLD_STATE_VERSION,
     updatedAt: Date.now(),
+    // Globally ordered commit sequence; SSE clients merge deltas by it.
+    seq: 0,
     players: {},
     users: {},
     regions: {},
     sessions: {},
     actions: {},
+    // 踩雷 / 征服 live feed and region memories that survive "reset all".
+    feed: [],
+    memories: {},
   }
 }
 
 function migrateState(value) {
   value.users = value.users || {}
+  value.feed = Array.isArray(value.feed) ? value.feed : []
+  value.memories = value.memories && typeof value.memories === 'object' ? value.memories : {}
+  if (!Number.isFinite(value.seq)) value.seq = 0
   for (const player of Object.values(value.players || {})) {
     if (!player || typeof player !== 'object') continue
     player.actionHistory = trimHistory(player.actionHistory)
@@ -86,6 +95,9 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
       if (player && Array.isArray(player.actionHistory) && player.actionHistory.length > ACTION_HISTORY_LIMIT) {
         player.actionHistory = player.actionHistory.slice(-ACTION_HISTORY_LIMIT)
       }
+    }
+    if (Array.isArray(state.feed) && state.feed.length > FEED_LIMIT) {
+      state.feed = state.feed.slice(-FEED_LIMIT)
     }
   }
 
@@ -252,6 +264,48 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     state.actions[actionId] = now()
   }
 
+  function setSeq(seq) {
+    const value = Number(seq)
+    if (!Number.isFinite(value) || value < 0) return state.seq
+    if (value > state.seq) state.seq = value
+    return state.seq
+  }
+
+  // Live feed items are appended once, ordered by arrival, trimmed to the
+  // newest FEED_LIMIT entries. Duplicate ids are ignored so replays are safe.
+  function appendFeed(item) {
+    if (!item || typeof item.id !== 'string') return null
+    state.feed = Array.isArray(state.feed) ? state.feed : []
+    if (state.feed.some((entry) => entry && entry.id === item.id)) return item
+    state.feed.push(item)
+    if (state.feed.length > FEED_LIMIT) state.feed = state.feed.slice(-FEED_LIMIT)
+    touch()
+    return item
+  }
+
+  function clearFeed() {
+    state.feed = []
+    touch()
+  }
+
+  function rememberMemory(key, memory) {
+    if (!key || !memory) return
+    state.memories[key] = memory
+    touch()
+  }
+
+  // Used by the Redis bridge when a newer remote snapshot/event arrives.
+  function replaceState(next) {
+    if (!next || typeof next !== 'object') return state
+    state = migrateState(next)
+    state.feed = Array.isArray(state.feed) ? state.feed : []
+    state.memories = state.memories && typeof state.memories === 'object' ? state.memories : {}
+    if (!Number.isFinite(state.seq)) state.seq = 0
+    loaded = true
+    touch()
+    return state
+  }
+
   return {
     load,
     flush,
@@ -266,6 +320,11 @@ export function createStateStore({ filePath, saveDelayMs = 250, now = () => Date
     isSessionRevoked,
     hasAction,
     rememberAction,
+    setSeq,
+    appendFeed,
+    clearFeed,
+    rememberMemory,
+    replaceState,
     get state() {
       return state
     },

@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#eef2f8" />
+    <title>扫雷世界 · 地球总览</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <span></span><span></span><span></span>
+            <span></span><span class="brand-mark-core"></span><span></span>
+            <span></span><span></span><span></span>
+          </div>
+          <div class="brand-copy">
+            <p class="eyebrow">MINESWEEPER WORLD</p>
+            <h1>扫雷世界</h1>
+          </div>
+        </div>
+
+        <label class="search-field" for="search-input">
+          <span class="search-icon" aria-hidden="true">⌕</span>
+          <input
+            id="search-input"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="搜索国家，例如 中国"
+          />
+        </label>
+
+        <div class="filter-bar" id="filter-bar" role="tablist" aria-label="进度筛选">
+          <button type="button" class="filter-button is-active" data-filter="all">全部</button>
+          <button type="button" class="filter-button" data-filter="playing">进行中</button>
+          <button type="button" class="filter-button" data-filter="done">已完成</button>
+        </div>
+
+        <section class="online-panel" id="online-panel" aria-label="在线玩家">
+          <header class="online-head">
+            <span class="online-title">在线 <strong id="online-count">0</strong></span>
+            <button type="button" class="online-me" id="open-my-profile" hidden>我的信息</button>
+          </header>
+          <div class="online-list" id="online-list"></div>
+        </section>
+
+        <div class="country-list" id="country-list" aria-label="国家列表"></div>
+
+        <div class="sidebar-foot">
+          <span class="foot-item"><i class="dot playable"></i>可玩国家</span>
+          <span class="foot-item"><i class="dot playing"></i>进行中</span>
+          <span class="foot-item"><i class="dot done"></i>已完成</span>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <button type="button" class="back-button" id="back-button" aria-label="返回上一级" hidden>←</button>
+          <nav class="breadcrumb" id="breadcrumb" aria-label="当前位置"></nav>
+          <div class="hud" id="hud"></div>
+          <button type="button" class="admin-reset" id="reset-all" hidden>重置全部</button>
+          <div class="auth-bar" id="auth-bar" aria-label="账号"></div>
+        </header>
+
+        <section class="stage">
+          <div class="viewport" id="viewport">
+            <canvas id="map-canvas" aria-label="世界地图"></canvas>
+            <canvas id="board-canvas" aria-label="扫雷棋盘" hidden></canvas>
+            <p class="view-hint" id="view-hint"></p>
+            <div class="light-toggle" id="light-toggle" role="group" aria-label="地球光照">
+              <button type="button" data-light="day">日间</button>
+              <button type="button" data-light="night" class="is-active">夜间</button>
+              <button type="button" data-light="auto">实时</button>
+            </div>
+            <button type="button" class="solar-toggle" id="solar-toggle">太阳系</button>
+            <p class="map-status" id="map-status" role="status" aria-live="polite" hidden></p>
+            <div class="role-banner" id="role-banner" hidden>
+              <span class="role-tag" id="role-tag">观战</span>
+              <span class="role-text" id="role-text"></span>
+              <button type="button" class="button ghost role-takeover" id="role-takeover" hidden>接管操作</button>
+            </div>
+            <div class="toast" id="toast" role="status" aria-live="polite"></div>
+            <section class="live-feed" id="live-feed" aria-label="扫雷实况">
+              <header class="live-feed-head">
+                <span class="live-feed-count" id="live-feed-count">0</span>
+                <h2 class="live-feed-title">扫雷实况</h2>
+                <button
+                  type="button"
+                  class="live-feed-toggle"
+                  id="live-feed-toggle"
+                  aria-expanded="true"
+                >
+                  收起
+                </button>
+              </header>
+              <div class="live-feed-list" id="live-feed-list"></div>
+              <p class="live-feed-empty" id="live-feed-empty">暂无实况</p>
+            </section>
+          </div>
+
+          <section class="region-strip" id="region-strip" hidden>
+            <div class="region-honour" id="region-honour"></div>
+            <div class="region-memory" id="region-memory"></div>
+            <button class="button ghost" type="button" id="open-memory" hidden>留痕</button>
+          </section>
+
+          <div class="board-tools" id="board-tools" hidden>
+            <div class="zoom-control" role="group" aria-label="缩放">
+              <button type="button" class="tool-button" id="zoom-out" aria-label="缩小">−</button>
+              <button type="button" class="zoom-value" id="zoom-reset" title="重置视图">100%</button>
+              <button type="button" class="tool-button" id="zoom-in" aria-label="放大">+</button>
+            </div>
+            <button type="button" class="tool-button toggle" id="flag-mode" aria-pressed="false">
+              <i class="flag-dot" aria-hidden="true"></i>
+              插旗模式
+            </button>
+            <button type="button" class="tool-button toggle is-active" id="sound-toggle" aria-pressed="true">
+              音效 · 开
+            </button>
+            <label class="wheel-setting" for="wheel-mode">
+              <span>滚轮</span>
+              <select id="wheel-mode">
+                <option value="zoom">缩放</option>
+                <option value="pan">平移</option>
+              </select>
+            </label>
+            <div class="seed-field">
+              <label for="seed-input">区域种子</label>
+              <input
+                id="seed-input"
+                type="text"
+                inputmode="numeric"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="输入种子"
+              />
+            </div>
+            <button class="button ghost" type="button" id="apply-seed">使用种子</button>
+            <button class="button primary" type="button" id="new-game">新一局</button>
+          </div>
+
+          <button type="button" class="rank-fab" id="open-leaderboard">排行</button>
+        </section>
+      </main>
+    </div>
+
+    <div class="auth-gate" id="auth-gate" hidden>
+      <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-gate-title">
+        <p class="eyebrow">SHARED WORLD</p>
+        <h2 id="auth-gate-title">登录后继续</h2>
+        <p class="auth-copy">
+          浏览地球、国家与区域不需要登录。挖掘、插旗或连开会修改共享世界，请先登录账号。
+        </p>
+        <div class="auth-tabs" id="auth-tabs" role="tablist" aria-label="登录或注册">
+          <button type="button" class="auth-tab is-active" data-mode="login" role="tab" aria-selected="true">
+            登录
+          </button>
+          <button type="button" class="auth-tab" data-mode="register" role="tab" aria-selected="false">
+            注册
+          </button>
+        </div>
+        <form class="auth-form" id="auth-form" novalidate>
+          <label class="auth-field">
+            <span>邮箱</span>
+            <input
+              id="auth-email"
+              type="email"
+              autocomplete="email"
+              spellcheck="false"
+              placeholder="you@example.com"
+              required
+            />
+          </label>
+          <div class="auth-field" id="auth-code-field" hidden>
+            <span>邮箱验证码</span>
+            <div class="auth-code-row">
+              <input
+                id="auth-code"
+                type="text"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                maxlength="6"
+                placeholder="6 位数字"
+              />
+              <button class="button ghost" type="button" id="auth-send-code">发送验证码</button>
+            </div>
+          </div>
+          <label class="auth-field">
+            <span>密码</span>
+            <input
+              id="auth-password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="至少 8 位"
+              required
+            />
+          </label>
+          <label class="auth-field" id="auth-name-field" hidden>
+            <span>昵称（可选）</span>
+            <input
+              id="auth-name"
+              type="text"
+              autocomplete="nickname"
+              maxlength="24"
+              placeholder="默认取邮箱前缀"
+            />
+          </label>
+          <p class="auth-note" id="auth-gate-note" hidden></p>
+          <div class="auth-actions">
+            <button class="button primary" type="submit" id="auth-submit">登录</button>
+            <button class="button ghost" type="button" id="auth-gate-dismiss">暂不登录</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="profile-gate" id="profile-gate" hidden>
+      <div class="profile-card" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+        <button type="button" class="profile-close" id="profile-close" aria-label="关闭">×</button>
+        <div id="profile-body"></div>
+      </div>
+    </div>
+
+    <div class="leaderboard-gate" id="leaderboard-gate" hidden>
+      <div class="leaderboard-card" role="dialog" aria-modal="true" aria-labelledby="leaderboard-title">
+        <header class="leaderboard-head">
+          <div>
+            <p class="eyebrow">GLOBAL RANKING</p>
+            <h2 id="leaderboard-title">全服排行榜</h2>
+          </div>
+          <button type="button" class="profile-close" id="leaderboard-close" aria-label="关闭">×</button>
+        </header>
+        <div class="leaderboard-list" id="leaderboard-list"></div>
+        <p class="leaderboard-empty" id="leaderboard-empty" hidden>还没有玩家上榜，先去揭开一片陆地吧</p>
+      </div>
+    </div>
+
+    <div class="landmark-gate" id="landmark-gate" hidden>
+      <div class="landmark-card" role="dialog" aria-modal="true" aria-labelledby="landmark-name">
+        <span class="landmark-badge" id="landmark-badge"></span>
+        <h2 id="landmark-name"></h2>
+        <p class="landmark-desc" id="landmark-desc"></p>
+        <p class="landmark-source" id="landmark-source"></p>
+        <button class="button primary" type="button" id="landmark-close">继续扫雷</button>
+      </div>
+    </div>
+
+    <div class="celebrate-gate" id="celebrate-gate" hidden>
+      <div class="celebrate-card" role="dialog" aria-modal="true">
+        <p class="eyebrow">REGION CONQUERED</p>
+        <h2 id="celebrate-title"></h2>
+        <p class="celebrate-copy" id="celebrate-copy"></p>
+        <p class="celebrate-egg" id="celebrate-egg"></p>
+        <button class="button primary" type="button" id="celebrate-close">收下荣誉</button>
+      </div>
+    </div>
+
+    <div class="memory-gate" id="memory-gate" hidden>
+      <form class="memory-card" id="memory-form" role="dialog" aria-modal="true" aria-labelledby="memory-title">
+        <button type="button" class="profile-close" id="memory-close" aria-label="关闭">×</button>
+        <p class="eyebrow">REGION MEMORY</p>
+        <h2 id="memory-title">留下地区记忆</h2>
+        <p class="memory-hint" id="memory-hint"></p>
+        <label class="auth-field">
+          <span>锚点方式</span>
+          <select id="memory-anchor-mode">
+            <option value="cell">选择我揭开的格子</option>
+            <option value="coord">输入经纬度</option>
+          </select>
+        </label>
+        <label class="auth-field" id="memory-cell-field">
+          <span>格子序号（也可直接点击棋盘上我揭开的格子）</span>
+          <input id="memory-cell-input" type="number" min="0" step="1" placeholder="格子序号" />
+        </label>
+        <button class="button ghost" type="button" id="memory-pick">在棋盘上选格</button>
+        <div class="memory-coord-row" id="memory-coord-field" hidden>
+          <label class="auth-field">
+            <span>经度</span>
+            <input id="memory-lng" type="number" step="0.0001" placeholder="例如 116.39" />
+          </label>
+          <label class="auth-field">
+            <span>纬度</span>
+            <input id="memory-lat" type="number" step="0.0001" placeholder="例如 39.90" />
+          </label>
+        </div>
+        <label class="auth-field">
+          <span>标题（最多 36 字）</span>
+          <input id="memory-title" type="text" maxlength="36" placeholder="给这片土地起个名字" />
+        </label>
+        <label class="auth-field">
+          <span>正文（最多 240 字）</span>
+          <textarea id="memory-body" rows="4" maxlength="240" placeholder="写下你在这里的发现"></textarea>
+        </label>
+        <label class="auth-field">
+          <span>徽章（最多 12 字）</span>
+          <input id="memory-badge" type="text" maxlength="12" placeholder="例如 首登纪念" />
+        </label>
+        <p class="auth-note" id="memory-note" hidden></p>
+        <div class="auth-actions">
+          <button class="button primary" type="submit" id="memory-submit">保存记忆</button>
+        </div>
+      </form>
+    </div>
+
+    <script type="module" src="./js/main.js?v=43"></script>
+  </body>
+</html>

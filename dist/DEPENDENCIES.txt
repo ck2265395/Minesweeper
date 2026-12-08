@@ -1,0 +1,4 @@
+Runtime dependencies: none (Node.js built-in modules only).
+Node.js engine: >=22.9
+Static assets: public/index.html, public/js/*, public/data/* (maps, flags, textures).
+Data directory: data/world-state.json (created on first write).

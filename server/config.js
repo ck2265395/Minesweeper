@@ -10,6 +10,14 @@ const PROJECT_ROOT = path.resolve(CURRENT_DIR, '..')
 const DEFAULT_PORT = 7788
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_TTL_HOURS = 24 * 7
+const DEFAULT_PRESENCE_RENEW_MS = 5 * 1000
+const DEFAULT_PRESENCE_TTL_MS = 18 * 1000
+const DEFAULT_SSE_HEARTBEAT_MS = 15 * 1000
+const DEFAULT_SHARED_POLL_MS = 800
+const DEFAULT_SHARED_SNAPSHOT_EVERY = 250
+const DEFAULT_FEED_LIMIT = 1500
+const DEFAULT_FEED_DELIVERY = 1000
+const DEFAULT_REDIS_PREFIX = 'minesweeper:teaching:'
 
 function text(value) {
   return String(value ?? '').trim()
@@ -18,6 +26,12 @@ function text(value) {
 function readBoolean(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback
   return ['1', 'true', 'yes', 'on'].includes(text(value).toLowerCase())
+}
+
+function readNumber(value, fallback, { min = 0 } = {}) {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed) || parsed < min) return fallback
+  return parsed
 }
 
 function readEmails(value) {
@@ -37,6 +51,9 @@ export function loadConfig(env = process.env) {
   const authEnabled = readBoolean(env.AUTH_ENABLED, true)
   const stateFile =
     text(env.WORLD_STATE_FILE) || path.resolve(PROJECT_ROOT, 'data', 'world-state.json')
+  // Local file storage always stays available; Redis is optional and, when
+  // configured, becomes the authoritative shared store (see shared-world.js).
+  const redisUrl = text(env.REDIS_URL)
 
   return {
     port,
@@ -58,6 +75,28 @@ export function loadConfig(env = process.env) {
       ttlHours,
       secure,
     },
+    presence: {
+      // Clients renew every renewMs; an owner that misses ttlMs is freed.
+      renewMs: readNumber(env.PRESENCE_RENEW_MS, DEFAULT_PRESENCE_RENEW_MS, { min: 1000 }),
+      ttlMs: readNumber(env.PRESENCE_TTL_MS, DEFAULT_PRESENCE_TTL_MS, { min: 1000 }),
+    },
+    shared: {
+      redisUrl,
+      redisConfigured: Boolean(redisUrl),
+      prefix: text(env.REDIS_PREFIX) || DEFAULT_REDIS_PREFIX,
+      pollMs: readNumber(env.SHARED_POLL_MS, DEFAULT_SHARED_POLL_MS, { min: 100 }),
+      snapshotEvery: Math.max(
+        1,
+        Math.floor(readNumber(env.SHARED_SNAPSHOT_EVERY, DEFAULT_SHARED_SNAPSHOT_EVERY, { min: 1 })),
+      ),
+      eventRetention: 600,
+      instanceId: text(env.INSTANCE_ID) || `${host}:${port}:${process.pid}`,
+    },
+    realtime: {
+      heartbeatMs: readNumber(env.SSE_HEARTBEAT_MS, DEFAULT_SSE_HEARTBEAT_MS, { min: 1000 }),
+      feedLimit: DEFAULT_FEED_LIMIT,
+      feedDelivery: DEFAULT_FEED_DELIVERY,
+    },
   }
 }
 
@@ -67,5 +106,8 @@ export function publicConfig(config) {
     adminConfigured: config.adminEmails.length > 0,
     emailDevMode: config.email.devMode,
     sessionSecure: config.session.secure,
+    sharedRedis: Boolean(config.shared && config.shared.redisConfigured),
+    presenceRenewMs: config.presence ? config.presence.renewMs : 0,
+    heartbeatMs: config.realtime ? config.realtime.heartbeatMs : 0,
   }
 }

@@ -1406,6 +1406,60 @@ test('server-side scoring, hit rollback, leaderboard, memory honours and persist
       assert.equal(aliceAfter.reveals, aliceBefore.reveals)
       assert.equal(aliceAfter.hits, aliceBefore.hits)
     })
+
+    await t.test('reset-all is admin-only and regenerates the world but keeps memories', async () => {
+      assert.ok((await snapshot('r1')).revealed.length > 0, 'expected progress to reset')
+      const beforeFeed = await parse(await request('/api/feed?limit=1000'))
+      assert.ok(beforeFeed.data.feed.length > 0, 'expected live feed entries before reset')
+
+      const anonymous = await request('/api/admin/reset-all', { method: 'POST' })
+      assert.equal(anonymous.status, 401)
+      assert.equal((await parse(anonymous)).desc, 'login-required')
+
+      const denied = await request('/api/admin/reset-all', { method: 'POST', cookie: bobCookie })
+      assert.equal(denied.status, 403)
+      assert.equal((await parse(denied)).desc, 'admin-required')
+
+      const adminLogin = await request('/api/auth/email/login', {
+        method: 'POST',
+        body: { email: ADMIN_EMAIL, password: 'password123' },
+      })
+      assert.equal(adminLogin.status, 200)
+      const adminCookie = cookieValue(adminLogin, SESSION_COOKIE)
+      await parse(adminLogin)
+
+      const reset = await request('/api/admin/reset-all', {
+        method: 'POST',
+        cookie: adminCookie,
+      })
+      assert.equal(reset.status, 200)
+      assert.equal((await parse(reset)).data.reset, true)
+
+      const r1After = await snapshot('r1')
+      assert.equal(r1After.status, 'ready')
+      assert.deepEqual(r1After.revealed, [])
+      assert.deepEqual(r1After.operators, {})
+      assert.equal(r1After.conqueror, null)
+
+      const worldAfter = await parse(await request('/api/world', { cookie: adminCookie }))
+      assert.deepEqual(worldAfter.data.regions, {})
+
+      const feedAfter = await parse(await request('/api/feed?limit=1000'))
+      assert.deepEqual(feedAfter.data.feed, [])
+
+      const aliceAfterReset = await me(aliceCookie)
+      assert.equal(aliceAfterReset.openId, aliceId)
+      assert.equal(aliceAfterReset.reveals, 0)
+      assert.equal(aliceAfterReset.hits, 0)
+      assert.equal(aliceAfterReset.wins, 0)
+      assert.equal(aliceAfterReset.score, 0)
+
+      const r2After = await snapshot('r2')
+      assert.equal(r2After.revealedCount, 0)
+      assert.equal(r2After.conqueror, null)
+      assert.equal(r2After.memory.title, '新的记忆')
+      assert.equal(r2After.memory.openId, aliceId)
+    })
   } finally {
     try {
       await store.flush()

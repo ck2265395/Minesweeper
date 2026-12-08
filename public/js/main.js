@@ -18,7 +18,10 @@ import { dedupeConquests } from './rules.js'
 import { createRenderer } from './renderer.js'
 import { GAME_STATUS } from './state.js'
 import { createStore, VIEW } from './store.js'
-import { loadWheelMode, saveWheelMode } from './storage.js'
+import { createEventStream } from './stream.js'
+import { createSolar } from './solar.js'
+import { createSound } from './sound.js'
+import { loadSoundEnabled, loadWheelMode, saveSoundEnabled, saveWheelMode } from './storage.js'
 import {
   drawGridImagery,
   getTileStatus,
@@ -78,6 +81,7 @@ const hud = document.querySelector('#hud')
 const viewHint = document.querySelector('#view-hint')
 const toast = document.querySelector('#toast')
 const lightToggle = document.querySelector('#light-toggle')
+const solarToggle = document.querySelector('#solar-toggle')
 const mapStatus = document.querySelector('#map-status')
 const boardTools = document.querySelector('#board-tools')
 const seedInput = document.querySelector('#seed-input')
@@ -88,7 +92,9 @@ const zoomInButton = document.querySelector('#zoom-in')
 const zoomResetButton = document.querySelector('#zoom-reset')
 const flagModeButton = document.querySelector('#flag-mode')
 const wheelModeSelect = document.querySelector('#wheel-mode')
+const soundToggle = document.querySelector('#sound-toggle')
 const authBar = document.querySelector('#auth-bar')
+const resetAllButton = document.querySelector('#reset-all')
 const authGate = document.querySelector('#auth-gate')
 const authGateNote = document.querySelector('#auth-gate-note')
 const authGateDismiss = document.querySelector('#auth-gate-dismiss')
@@ -147,8 +153,14 @@ const memoryTitle = document.querySelector('#memory-title')
 const memoryBodyInput = document.querySelector('#memory-body')
 const memoryBadge = document.querySelector('#memory-badge')
 const memoryNote = document.querySelector('#memory-note')
+const liveFeed = document.querySelector('#live-feed')
+const liveFeedToggle = document.querySelector('#live-feed-toggle')
+const liveFeedList = document.querySelector('#live-feed-list')
+const liveFeedEmpty = document.querySelector('#live-feed-empty')
+const liveFeedCount = document.querySelector('#live-feed-count')
 
 const camera = createCamera()
+const sound = createSound({ enabled: loadSoundEnabled() })
 const renderer = createRenderer(boardCanvas, camera)
 const globe = createGlobe(mapCanvas, {
   onFlagLoad: () => {
@@ -160,6 +172,9 @@ const globe = createGlobe(mapCanvas, {
   },
 })
 const country = createCountryView(mapCanvas)
+const solar = createSolar(mapCanvas, {
+  onEarth: () => exitSolar(),
+})
 
 let store = null
 let wheelMode = loadWheelMode()
@@ -188,6 +203,13 @@ const landmarkQueue = []
 let memoryContext = null
 let pickMemoryCell = false
 let leaderboardOpen = false
+let solarActive = false
+let eventStream = null
+let realtimeStatus = 'idle'
+let realtimeOpened = false
+let liveFeedItems = []
+let feedFollow = true
+let feedCollapsed = false
 
 // Per-tab connection id: several tabs of one account stay one online player.
 function getClientId() {
@@ -519,6 +541,7 @@ function syncAdminTools() {
   if (seedField) seedField.hidden = !editable
   newGameButton.hidden = !editable
   applySeedButton.hidden = !editable
+  resetAllButton.hidden = !editable
 }
 
 function applyAuth(next) {
@@ -649,6 +672,35 @@ for (const button of lightToggle.querySelectorAll('button')) {
     if (store && store.getView().name === VIEW.GLOBE) renderMap()
   })
 }
+
+solarToggle.addEventListener('click', () => {
+  if (solarActive) exitSolar()
+  else enterSolar()
+})
+
+resetAllButton.addEventListener('click', async () => {
+  if (!isAdmin()) return
+  const confirmed = window.confirm(
+    '重置全部世界？所有区域、战绩与实况都会清空，玩家身份、当前操作资格与地区记忆会保留。',
+  )
+  if (!confirmed) return
+  const result = await store.resetAll()
+  if (!result || !result.ok) {
+    if (result && result.authRequired) {
+      await handleAuthExpired()
+      return
+    }
+    showToast(result && result.status === 403 ? '仅管理员可以重置全部' : '重置全部失败，请重试')
+    return
+  }
+  renderer.cancelAnimation()
+  hoverCell = null
+  lastTap = null
+  renderLiveFeed([])
+  syncView()
+  renderBoard()
+  showToast('世界已重置，战绩与实况已清空')
+})
 
 onTilesChanged(() => {
   if (!store) return
@@ -952,6 +1004,176 @@ function renderRoleBanner() {
   roleTakeover.hidden = true
 }
 
+/* ---------- live feed & realtime ---------- */
+
+function formatFeedTime(at) {
+  const date = new Date(Number(at) || Date.now())
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function feedPlaceOf(item) {
+  const flag = countryFlag(item.isoA2)
+  const name = countryNameOf(item.isoA2)
+  return `${flag} ${name}${item.regionId ? ` · ${item.regionId}` : ''}`.trim()
+}
+
+function buildFeedRow(item) {
+  const conquest = item.type === 'conquest'
+  const row = document.createElement('div')
+  row.className = `feed-item ${conquest ? 'is-conquest' : 'is-hit'}`
+  row.append(avatarNode({ name: item.name, avatarUrl: item.avatarUrl }, 'feed-avatar'))
+  const copy = document.createElement('div')
+  copy.className = 'feed-copy'
+  const head = document.createElement('div')
+  head.className = 'feed-head'
+  if (conquest) head.append(span('feed-trophy', '🏆'))
+  head.append(span('feed-name', item.name || '玩家'))
+  head.append(span('feed-action', conquest ? '征服了这片土地' : '踩中了地雷'))
+  copy.append(head)
+  copy.append(span('feed-place', feedPlaceOf(item)))
+  copy.append(span('feed-time', formatFeedTime(item.at)))
+  row.append(copy)
+  return row
+}
+
+function renderLiveFeed(items) {
+  if (Array.isArray(items)) liveFeedItems = items
+  const list = liveFeedItems.slice(-1000)
+  liveFeedCount.textContent = String(list.length)
+  liveFeedEmpty.hidden = list.length > 0
+
+  const scroller = liveFeedList
+  const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60
+  const follow = feedFollow || nearBottom
+  const previousTop = scroller.scrollTop
+  scroller.replaceChildren(...list.map(buildFeedRow))
+  if (follow) {
+    scroller.scrollTop = scroller.scrollHeight
+    feedFollow = true
+  } else {
+    scroller.scrollTop = previousTop
+  }
+}
+
+function currentRegionKeyOf() {
+  const view = store.getView()
+  return view.name === VIEW.REGION ? `${view.isoA2}:${view.regionId}` : ''
+}
+
+function refreshFromStore() {
+  renderHud()
+  renderSidebar()
+  renderOnlinePanel()
+  renderRoleBanner()
+  renderLiveFeed(store.getFeed())
+  if (store.getView().name === VIEW.REGION) renderBoard()
+  else renderActiveView()
+}
+
+function handleRealtimeSnapshot(payload) {
+  if (!payload) return
+  store.applySnapshotEvent(payload)
+  const online = Array.isArray(payload.online) ? payload.online : []
+  presenceState = { total: online.length, online }
+  refreshFromStore()
+  if (leaderboardOpen) loadLeaderboard()
+}
+
+async function realignRealtime() {
+  try {
+    await store.resync()
+    refreshFromStore()
+  } catch (error) {
+    showToast('实时数据正在重新对齐')
+  }
+}
+
+function handleRealtimeDelta(event) {
+  if (!event) return
+  const result = store.applyDelta(event)
+  if (result.resync) {
+    realignRealtime()
+    return
+  }
+  if (!result.applied) {
+    if (result.duplicate && Array.isArray(event.feed) && event.feed.length > 0) {
+      renderLiveFeed(store.getFeed())
+    }
+    return
+  }
+  renderHud()
+  renderSidebar()
+  if (result.reset) {
+    syncView()
+    renderLiveFeed([])
+    showToast('管理员已重置全部世界', 3200)
+    return
+  }
+  renderBoard()
+  renderRoleBanner()
+  renderOnlinePanel()
+  if (Array.isArray(event.feed) && event.feed.length > 0) renderLiveFeed(store.getFeed())
+  if (leaderboardOpen) loadLeaderboard()
+}
+
+function handleRealtimePresence(payload) {
+  if (!store.applyPresence(payload)) return
+  const online = Array.isArray(payload.online) ? payload.online : []
+  presenceState = { total: online.length, online }
+  renderOnlinePanel()
+  renderHud()
+  if (leaderboardOpen && Array.isArray(payload.leaderboard)) {
+    renderLeaderboard({ list: payload.leaderboard })
+  }
+}
+
+function startRealtime() {
+  if (eventStream) return
+  eventStream = createEventStream({
+    url: '/api/events',
+    heartbeatTimeoutMs: 45000,
+    handlers: {
+      snapshot: handleRealtimeSnapshot,
+      delta: handleRealtimeDelta,
+      presence: handleRealtimePresence,
+      onOpen: () => {
+        realtimeStatus = 'open'
+        // A reconnect needs a fresh snapshot to recover anything missed.
+        if (realtimeOpened) realignRealtime()
+        realtimeOpened = true
+      },
+      onError: () => {
+        realtimeStatus = 'reconnecting'
+      },
+      onStatus: (status) => {
+        realtimeStatus = status
+      },
+    },
+  })
+  eventStream.start()
+}
+
+function setupLiveFeedPanel() {
+  liveFeedToggle.addEventListener('click', () => {
+    feedCollapsed = !feedCollapsed
+    liveFeed.classList.toggle('is-collapsed', feedCollapsed)
+    liveFeedToggle.textContent = feedCollapsed ? '展开' : '收起'
+    liveFeedToggle.setAttribute('aria-expanded', String(!feedCollapsed))
+  })
+  liveFeedList.addEventListener('scroll', () => {
+    const nearBottom =
+      liveFeedList.scrollHeight - liveFeedList.scrollTop - liveFeedList.clientHeight < 60
+    feedFollow = nearBottom
+  })
+  // Keep panel gestures (wheel / touch) from reaching the map canvases.
+  for (const type of ['wheel', 'pointerdown', 'touchstart', 'mousedown']) {
+    liveFeed.addEventListener(type, (event) => event.stopPropagation(), { passive: true })
+  }
+}
+
 async function refreshPresence() {
   try {
     const data = await store.refreshPresence()
@@ -1010,9 +1232,10 @@ function sendLeaveBeacon() {
 function startPresenceTimers() {
   refreshPresence()
   sendHeartbeat()
-  setInterval(refreshPresence, 5000)
-  setInterval(sendHeartbeat, 10000)
-  setInterval(pollRegion, 4000)
+  // SSE carries live presence; this slower poll is only a fallback.
+  setInterval(refreshPresence, 15000)
+  setInterval(sendHeartbeat, 5000)
+  setInterval(pollRegion, 15000)
   window.addEventListener('pagehide', sendLeaveBeacon)
 }
 
@@ -1551,7 +1774,46 @@ async function handlePrivacyToggle(toggle) {
 
 /* ---------- navigation ---------- */
 
+function stopSolarMode() {
+  if (!solarActive) return
+  solarActive = false
+  solar.stop()
+  solarToggle.textContent = '太阳系'
+  solarToggle.classList.remove('is-active')
+}
+
+function enterSolar() {
+  if (!store) return
+  if (store.getView().name !== VIEW.GLOBE) goGlobe()
+  if (solarActive) return
+  solarActive = true
+  mapCanvas.hidden = false
+  boardCanvas.hidden = true
+  boardTools.hidden = true
+  viewHint.hidden = false
+  viewHint.textContent = '拖动平移 · 滚轮缩放 · 点击地球返回'
+  lightToggle.hidden = true
+  solarToggle.textContent = '回到地球'
+  solarToggle.classList.add('is-active')
+  hoverIso = null
+  hoverCode = null
+  mapCanvas.classList.remove('is-pointing')
+  solar.start()
+}
+
+function exitSolar() {
+  if (!solarActive) return
+  stopSolarMode()
+  syncView()
+  renderMap()
+}
+
 function renderMap() {
+  if (solarActive) {
+    solar.draw()
+    updateMapStatus()
+    return
+  }
   const view = store.getView()
   if (view.name === VIEW.GLOBE) {
     globe.render({ hoverIso, conquests: collectConquests() })
@@ -1613,6 +1875,7 @@ function updateFlagButton() {
 }
 
 function syncView() {
+  stopSolarMode()
   const view = store.getView()
   const isRegion = view.name === VIEW.REGION
 
@@ -1716,15 +1979,20 @@ function afterBoardAction(result, cell) {
   renderSidebar()
   if (result && result.hitMine && cell && snapshot) {
     renderer.playExplosion(cell.row * snapshot.cols + cell.col)
+    sound.hit()
   } else if (result && Array.isArray(result.cells) && result.cells.length > 0) {
     renderer.playReveal(result.cells)
+    sound.reveal()
   }
   if (!result) return
   if (leaderboardOpen) loadLeaderboard()
   const status = snapshot ? snapshot.status : ''
   const wasWon = lastRegionStatus === GAME_STATUS.WON
   lastRegionStatus = status
-  if (!wasWon && status === GAME_STATUS.WON) showCelebration(snapshot)
+  if (!wasWon && status === GAME_STATUS.WON) {
+    sound.conquer()
+    showCelebration(snapshot)
+  }
   if (snapshot && Array.isArray(snapshot.landmarks)) {
     const fresh = []
     for (const landmark of snapshot.landmarks) {
@@ -1789,9 +2057,40 @@ function handleChord(cell) {
   return runAction('chord', cell)
 }
 
-function handleFlag(cell) {
+async function handleFlag(cell) {
   lastTap = null
-  return runAction('flag', cell)
+  if (actionPending) return
+  if (!authState.user) {
+    showAuthGate()
+    return
+  }
+  if (store.getRole() === 'spectator') {
+    showActionFailure('not-operator')
+    return
+  }
+  const token = store.beginOptimisticFlag(cell.row, cell.col)
+  if (!token) return
+  renderBoard()
+  actionPending = true
+  try {
+    const result = await store.flag(cell.row, cell.col)
+    if (!result || result.authRequired) {
+      store.rollbackOptimisticFlag(token)
+      renderBoard()
+      if (result && result.authRequired) await handleAuthExpired()
+      return
+    }
+    if (!result.ok) {
+      store.rollbackOptimisticFlag(token)
+      renderBoard()
+      showActionFailure(result.reason)
+      return
+    }
+    sound.flag()
+    afterBoardAction(null, cell)
+  } finally {
+    actionPending = false
+  }
 }
 
 function handleTap(cell) {
@@ -1889,7 +2188,7 @@ attachInput(boardCanvas, {
 /* ---------- map interaction ---------- */
 
 function updateMapHover(event) {
-  if (!isMapView()) return
+  if (!isMapView() || solarActive) return
   const view = store.getView()
   if (view.name === VIEW.GLOBE) {
     const conquest = globe.hitTestConquest(event.clientX, event.clientY)
@@ -1918,7 +2217,7 @@ function updateMapHover(event) {
 }
 
 function handleMapPointerDown(event) {
-  if (!isMapView()) return
+  if (!isMapView() || solarActive) return
   if (event.pointerType === 'mouse' && event.button !== 0) return
   try {
     mapCanvas.setPointerCapture(event.pointerId)
@@ -1937,7 +2236,7 @@ function handleMapPointerDown(event) {
 }
 
 function handleMapPointerMove(event) {
-  if (!isMapView()) return
+  if (!isMapView() || solarActive) return
   if (!mapDrag || mapDrag.pointerId !== event.pointerId) {
     updateMapHover(event)
     return
@@ -1960,6 +2259,7 @@ function handleMapPointerMove(event) {
 }
 
 function handleMapPointerUp(event) {
+  if (solarActive) return
   if (!mapDrag || mapDrag.pointerId !== event.pointerId) return
   const gesture = mapDrag
   mapDrag = null
@@ -1991,6 +2291,7 @@ function handleMapPointerUp(event) {
 }
 
 function handleMapPointerLeave() {
+  if (solarActive) return
   if (mapDrag) return
   if (hoverIso === null && hoverCode === null) return
   hoverIso = null
@@ -2012,6 +2313,7 @@ mapCanvas.addEventListener(
   'wheel',
   (event) => {
     event.preventDefault()
+    if (solarActive) return
     if (store.getView().name !== VIEW.GLOBE) return
     globe.zoomBy(Math.exp(-event.deltaY * 0.0015))
     renderMap()
@@ -2213,6 +2515,21 @@ wheelModeSelect.addEventListener('change', () => {
   saveWheelMode(wheelMode)
 })
 
+function syncSoundToggle() {
+  const enabled = sound.isEnabled()
+  soundToggle.classList.toggle('is-active', enabled)
+  soundToggle.setAttribute('aria-pressed', String(enabled))
+  soundToggle.textContent = enabled ? '音效 · 开' : '音效 · 关'
+}
+
+soundToggle.addEventListener('click', () => {
+  const next = !sound.isEnabled()
+  sound.setEnabled(next)
+  saveSoundEnabled(next)
+  syncSoundToggle()
+})
+syncSoundToggle()
+
 /* ---------- boot ---------- */
 
 async function loadJSON(path) {
@@ -2235,7 +2552,9 @@ async function boot() {
   await store.refreshWorld().catch(() => null)
   await store.restoreLast()
   syncView()
+  setupLiveFeedPanel()
   startPresenceTimers()
+  startRealtime()
 
   const resizeObserver = new ResizeObserver(() => {
     renderActiveView()

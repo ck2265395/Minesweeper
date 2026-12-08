@@ -1,0 +1,7 @@
+name=minesweeper-world
+version=1.0.0
+builtAt=2026-12-08T01:49:04.339Z
+commit=5f792576ce57b33adb2c0b288a2f1426a1ddafe6
+branch=main
+subject=feat: 积分
+node=v24.22.1

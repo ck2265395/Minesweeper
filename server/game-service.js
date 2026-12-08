@@ -326,7 +326,10 @@ export function createGameService({
       profiles: operatorProfiles(operators),
       operator: ownerInfo(keyOf(isoA2, regionId)),
       conqueror: record ? conquerorOf(record) : null,
-      memory: record ? record.memory || null : null,
+      memory:
+        (record && record.memory) ||
+        (store.state.memories && store.state.memories[keyOf(isoA2, regionId)]) ||
+        null,
       landmarks: displayLandmarks(isoA2, regionId, regionData, game),
       lastSweptAt: record ? Number(record.lastSweptAt) || 0 : 0,
       updatedAt: record ? record.updatedAt : at,
@@ -386,6 +389,8 @@ export function createGameService({
     if (FINISHED.has(game.status)) return fail(409, 'finished')
 
     const beforeStatus = game.status
+    const beforeRevealed = new Set(collectIndices(game.revealed))
+    const beforeFlags = new Set(collectIndices(game.flagged))
     let outcome
     let affected
     if (action === 'reveal') {
@@ -493,6 +498,39 @@ export function createGameService({
 
     store.state.regions[key] = record
     store.rememberAction(actionId)
+
+    // Live feed: a hit mine and a finished region each produce exactly one
+    // unique broadcast item. The same payload is written to the shared store
+    // and forwarded to every SSE client.
+    const feed = []
+    if (outcome.hitMine) {
+      feed.push(
+        store.appendFeed({
+          id: `hit:${actionId}`,
+          type: 'hit',
+          openId: player.openId,
+          name: playerRecord.name,
+          avatarUrl: playerRecord.avatarUrl || '',
+          isoA2,
+          regionId,
+          at,
+        }),
+      )
+    }
+    if (game.status === GAME_STATUS.WON && beforeStatus !== GAME_STATUS.WON) {
+      feed.push(
+        store.appendFeed({
+          id: `conquest:${actionId}`,
+          type: 'conquest',
+          openId: player.openId,
+          name: playerRecord.name,
+          avatarUrl: playerRecord.avatarUrl || '',
+          isoA2,
+          regionId,
+          at,
+        }),
+      )
+    }
     store.touch()
 
     return {
@@ -512,6 +550,75 @@ export function createGameService({
       },
       snapshot: displaySnapshot(record, game, regionData, isoA2, regionId, at),
       player: publicPlayer(playerRecord),
+      feed: feed.filter(Boolean),
+      patch: buildActionPatch({
+        record,
+        game,
+        key,
+        isoA2,
+        regionId,
+        playerRecord,
+        beforeRevealed,
+        beforeFlags,
+        at,
+      }),
+    }
+  }
+
+  // Compact per-action delta: only changed cells, the acting player's stats and
+  // the region summary. Clients merge it by the global commit sequence so a
+  // normal move never rebroadcasts the whole map.
+  function buildActionPatch({
+    record,
+    game,
+    key,
+    isoA2,
+    regionId,
+    playerRecord,
+    beforeRevealed,
+    beforeFlags,
+    at,
+  }) {
+    const afterRevealed = new Set(collectIndices(game.revealed))
+    const afterFlags = new Set(collectIndices(game.flagged))
+    const revealed = [...afterRevealed].filter((index) => !beforeRevealed.has(index))
+    const removed = [...beforeRevealed].filter((index) => !afterRevealed.has(index))
+    const flagsAdded = [...afterFlags].filter((index) => !beforeFlags.has(index))
+    const flagsRemoved = [...beforeFlags].filter((index) => !afterFlags.has(index))
+    const changed = new Set([...revealed, ...removed, ...flagsAdded, ...flagsRemoved])
+    const adjacent = {}
+    for (const index of revealed) adjacent[index] = game.adjacent[index]
+    const operators = {}
+    for (const index of changed) operators[index] = record.operators[index] || null
+    return {
+      type: 'region',
+      key,
+      isoA2,
+      regionId,
+      region: record,
+      players: { [playerRecord.openId]: playerRecord },
+      changes: {
+        revealed,
+        removed,
+        flagsAdded,
+        flagsRemoved,
+        adjacent,
+        operators,
+      },
+      summary: {
+        status: game.status,
+        revealedCount: game.revealedCount,
+        flagsUsed: game.flagsUsed,
+        gainedTotal: game.gainedTotal,
+        minesRemaining: game.minesRemaining,
+        startedAt: game.startedAt,
+        endedAt: game.endedAt,
+        mines: FINISHED.has(game.status) ? collectIndices(game.mines) : null,
+        conqueror: record.conqueror || null,
+        memory: record.memory || null,
+        lastSweptAt: at,
+        updatedAt: record.updatedAt,
+      },
     }
   }
 
@@ -521,13 +628,70 @@ export function createGameService({
     if (!regionData) return fail(404, 'unknown-region')
     const nextSeed = typeof seed === 'string' && SEED_PATTERN.test(seed) ? seed : undefined
     const key = keyOf(isoA2, regionId)
+    const previous = store.state.regions[key]
+    if (previous && previous.memory) store.rememberMemory(key, previous.memory)
     delete store.state.regions[key]
     store.touch()
     const game = freshGame(regionData, isoA2, regionId, nextSeed)
     return {
       ok: true,
       snapshot: displaySnapshot(null, game, regionData, isoA2, regionId, now()),
+      patch: {
+        type: 'region',
+        key,
+        isoA2,
+        regionId,
+        region: null,
+        players: {},
+        summary: null,
+      },
     }
+  }
+
+  // Admin-only full reset: regenerate every region, clear every score and the
+  // live feed, but keep player identities, their current operator eligibility
+  // (presence is untouched) and the region memories they left behind.
+  function resetAll({ player }) {
+    if (!isAdmin(player)) return fail(403, 'admin-required')
+    const at = now()
+    const memories = {}
+    for (const [key, record] of Object.entries(store.state.regions)) {
+      if (record && record.memory) memories[key] = record.memory
+    }
+    store.state.memories = { ...(store.state.memories || {}), ...memories }
+    store.state.regions = {}
+    store.clearFeed()
+    const players = {}
+    for (const record of Object.values(store.state.players)) {
+      if (!record || !record.openId) continue
+      record.wins = 0
+      record.reveals = 0
+      record.hits = 0
+      record.flagToggles = 0
+      record.bestByRegion = {}
+      record.lastActionByRegion = {}
+      record.actionHistory = []
+      players[record.openId] = record
+    }
+    store.touch()
+    return {
+      ok: true,
+      at,
+      players,
+      memories: store.state.memories,
+      patch: {
+        type: 'reset-all',
+        at,
+        players,
+        memories: store.state.memories,
+      },
+    }
+  }
+
+  function getFeed(limit = 1000) {
+    const feed = Array.isArray(store.state.feed) ? store.state.feed : []
+    const max = Math.max(1, Math.min(1500, Number(limit) || 1000))
+    return feed.slice(-max)
   }
 
   function getWorld(player) {
@@ -657,7 +821,11 @@ export function createGameService({
     const record = store.ensurePlayer(player)
     record.publicProfile = publicProfile
     store.touch()
-    return { ok: true, player: publicPlayer(record) }
+    return {
+      ok: true,
+      player: publicPlayer(record),
+      patch: { type: 'players', players: { [record.openId]: record } },
+    }
   }
 
   // Nickname and avatar are the only editable identity fields. The avatar is a
@@ -691,7 +859,11 @@ export function createGameService({
     }
     if (nextAvatar !== null) record.avatarUrl = nextAvatar
     store.touch()
-    return { ok: true, player: publicPlayer(record) }
+    return {
+      ok: true,
+      player: publicPlayer(record),
+      patch: { type: 'players', players: { [record.openId]: record } },
+    }
   }
 
   function getLeaderboard(viewer) {
@@ -798,9 +970,22 @@ export function createGameService({
       col: anchor.col,
       at: now(),
     }
+    store.rememberMemory(key, record.memory)
     record.updatedAt = record.updatedAt || now()
     store.touch()
-    return { ok: true, memory: record.memory }
+    return {
+      ok: true,
+      memory: record.memory,
+      patch: {
+        type: 'region',
+        key,
+        isoA2,
+        regionId,
+        region: record,
+        players: { [player.openId]: playerRecord },
+        summary: { memory: record.memory, updatedAt: record.updatedAt },
+      },
+    }
   }
 
   function publicPlayer(playerRecord) {
@@ -826,6 +1011,8 @@ export function createGameService({
     getGame,
     applyAction,
     resetRegion,
+    resetAll,
+    getFeed,
     enterRegion,
     listOnline,
     getProfile,

@@ -6,6 +6,8 @@
   "description": "Teaching Minesweeper board built with vanilla JavaScript, Canvas, and Node.js.",
   "scripts": {
     "start": "node --env-file-if-exists=.env server/server.js",
+    "build": "node scripts/build.mjs",
+    "start:dist": "node --env-file-if-exists=.env dist/server/server.js",
     "test": "node --test"
   },
   "engines": {

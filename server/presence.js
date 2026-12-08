@@ -5,7 +5,10 @@
 // player: at most one region at a time, and it expires when no heartbeat or
 // action mentions that region for longer than the TTL.
 
-export const PRESENCE_TTL_MS = 30 * 1000
+// Clients are expected to renew roughly every PRESENCE_RENEW_MS; an entry that
+// has not renewed for PRESENCE_TTL_MS is considered gone.
+export const PRESENCE_RENEW_MS = 5 * 1000
+export const PRESENCE_TTL_MS = 18 * 1000
 
 export function regionKeyOf(isoA2, regionId) {
   return `${isoA2}:${regionId}`

@@ -124,6 +124,15 @@ export function createStore({ world, clientId = '' }) {
   let current = null
   let currentRegion = null
   let player = null
+  // Realtime state merged from SSE deltas. worldVersion is the latest commit
+  // sequence we have applied; seenActions dedupes HTTP and SSE copies.
+  let worldVersion = 0
+  const seenActions = new Set()
+  const confirmedActions = new Set()
+  let feed = []
+  let online = []
+  let leaderboard = null
+  let lastDeltaAt = 0
 
   function persistView() {
     if (view.name === VIEW.GLOBE) {
@@ -452,17 +461,18 @@ export function createStore({ world, clientId = '' }) {
     return { ...current, elapsedMs: elapsedOf(current) }
   }
 
-  async function sendAction(action, row, col) {
+  async function sendAction(action, row, col, options = {}) {
     if (view.name !== VIEW.REGION || !currentRegion) {
       return { ok: false, reason: 'no-region' }
     }
+    const actionId = options.actionId || createActionId()
     const payload = {
       isoA2: currentRegion.isoA2,
       regionId: currentRegion.regionId,
       action,
       row,
       col,
-      actionId: createActionId(),
+      actionId,
     }
     try {
       const data = await requestJson('/api/actions', {
@@ -470,10 +480,11 @@ export function createStore({ world, clientId = '' }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       })
+      noteAction(actionId, true)
       applySnapshot(currentRegion.isoA2, currentRegion.regionId, data && data.snapshot)
       if (data && data.player) player = data.player
       refreshWorld().catch(() => {})
-      return { ok: true, ...(data ? data.result : {}) }
+      return { ok: true, actionId, ...(data ? data.result : {}) }
     } catch (error) {
       if (error.status === 401) {
         return { ok: false, authRequired: true, reason: error.reason }
@@ -510,6 +521,242 @@ export function createStore({ world, clientId = '' }) {
       }
       return { ok: false, reason: error.reason || error.message, status: error.status }
     }
+  }
+
+  function noteAction(actionId, confirmed = false) {
+    if (!actionId) return
+    if (confirmed) confirmedActions.add(actionId)
+    else seenActions.add(actionId)
+  }
+
+  function mergeWorldPatch(event) {
+    if (!event.key) return
+    if (event.region === null) {
+      delete worldRegions[event.key]
+      return
+    }
+    const entry = worldRegions[event.key] || {}
+    const summary = event.summary || {}
+    const region = event.region || {}
+    const revealedCount = Number(summary.revealedCount ?? region.revealedCount ?? entry.revealedCount) || 0
+    const landCells = Number(region.landCells ?? entry.landCells) || 0
+    worldRegions[event.key] = {
+      ...entry,
+      status: summary.status || region.status || entry.status || 'idle',
+      seed: region.seed || entry.seed,
+      landCells,
+      revealedCount,
+      revealedPct: landCells > 0 ? Math.min(100, Math.round((revealedCount / landCells) * 100)) : 0,
+      operator: region.operator !== undefined ? region.operator : entry.operator || null,
+      conqueror:
+        summary.conqueror !== undefined
+          ? summary.conqueror
+          : region.conqueror !== undefined
+            ? region.conqueror
+            : entry.conqueror || null,
+      updatedAt: summary.updatedAt || region.updatedAt || entry.updatedAt || null,
+    }
+  }
+
+  function applyChanges(changes, summary) {
+    if (!current || !changes) return
+    const size = current.revealed.length
+    for (const index of changes.revealed || []) {
+      if (index < 0 || index >= size) continue
+      current.revealed[index] = 1
+      current.flagged[index] = 0
+      if (changes.adjacent && changes.adjacent[index] !== undefined) {
+        current.adjacent[index] = Number(changes.adjacent[index]) || 0
+      }
+    }
+    for (const index of changes.removed || []) {
+      if (index < 0 || index >= size) continue
+      current.revealed[index] = 0
+      current.adjacent[index] = 0
+    }
+    for (const index of changes.flagsAdded || []) {
+      if (index < 0 || index >= size) continue
+      current.flagged[index] = 1
+    }
+    for (const index of changes.flagsRemoved || []) {
+      if (index < 0 || index >= size) continue
+      current.flagged[index] = 0
+    }
+    if (changes.operators) {
+      current.operators = current.operators || {}
+      for (const [key, operator] of Object.entries(changes.operators)) {
+        if (operator) current.operators[key] = operator
+        else delete current.operators[key]
+      }
+    }
+    if (!summary) return
+    const keys = [
+      'status',
+      'revealedCount',
+      'flagsUsed',
+      'gainedTotal',
+      'minesRemaining',
+      'startedAt',
+      'endedAt',
+      'conqueror',
+      'lastSweptAt',
+      'updatedAt',
+    ]
+    for (const key of keys) {
+      if (summary[key] !== undefined) current[key] = summary[key]
+    }
+    if (summary.memory !== undefined) current.memory = summary.memory
+    if (Array.isArray(summary.mines) && summary.mines.length > 0) {
+      const mines = new Uint8Array(size)
+      for (const index of summary.mines) {
+        if (index >= 0 && index < size) mines[index] = 1
+      }
+      current.mines = mines
+    }
+  }
+
+  function applyPlayerPatch(players) {
+    if (!players || !player) return
+    const mine = players[player.openId]
+    if (!mine) return
+    player = {
+      ...player,
+      name: mine.name || player.name,
+      avatarUrl: mine.avatarUrl !== undefined ? mine.avatarUrl : player.avatarUrl,
+      publicProfile:
+        mine.publicProfile !== undefined ? mine.publicProfile : player.publicProfile,
+    }
+  }
+
+  function appendFeedItems(items) {
+    if (!Array.isArray(items) || items.length === 0) return false
+    const known = new Set(feed.map((item) => item && item.id))
+    let changed = false
+    for (const item of items) {
+      if (!item || typeof item.id !== 'string' || known.has(item.id)) continue
+      known.add(item.id)
+      feed.push(item)
+      changed = true
+    }
+    if (feed.length > 1000) {
+      feed.sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0))
+      feed = feed.slice(-1000)
+    }
+    return changed
+  }
+
+  // Applies one SSE delta. Deltas are merged strictly by the global sequence;
+  // a gap asks the caller to resync instead of silently drifting.
+  function applyDelta(event) {
+    if (!event || typeof event !== 'object') return { applied: false }
+    lastDeltaAt = Date.now()
+    const seq = Number(event.seq) || 0
+    if (seq > 0) {
+      if (seq <= worldVersion) return { applied: false, duplicate: true }
+      if (worldVersion > 0 && seq > worldVersion + 1) return { applied: false, resync: true }
+      worldVersion = seq
+    }
+    if (event.type === 'reset-all') {
+      worldRegions = {}
+      feed = []
+      current = null
+      if (event.players && player && event.players[player.openId]) {
+        const mine = event.players[player.openId]
+        player = {
+          ...player,
+          wins: mine.wins || 0,
+          reveals: mine.reveals || 0,
+          hits: mine.hits || 0,
+          score: 0,
+        }
+      }
+      return { applied: true, reset: true }
+    }
+    if (event.actionId) {
+      if (seenActions.has(event.actionId) || confirmedActions.has(event.actionId)) {
+        // State is already applied (HTTP response or an earlier copy); only the
+        // feed may still be missing for the originating client.
+        if (Array.isArray(event.feed)) appendFeedItems(event.feed)
+        return { applied: false, duplicate: true }
+      }
+      seenActions.add(event.actionId)
+    }
+    const isCurrent =
+      currentRegion && event.key === regionKey(currentRegion.isoA2, currentRegion.regionId)
+    if (isCurrent) applyChanges(event.changes, event.summary)
+    mergeWorldPatch(event)
+    applyPlayerPatch(event.players)
+    if (Array.isArray(event.feed)) appendFeedItems(event.feed)
+    return { applied: true }
+  }
+
+  function applyPresence(payload) {
+    if (!payload || typeof payload !== 'object') return false
+    if (Array.isArray(payload.online)) online = payload.online
+    if (Array.isArray(payload.leaderboard)) leaderboard = payload.leaderboard
+    // `version` is informational only: presence carries no world data, so it
+    // must not advance the merge cursor or real deltas would be dropped.
+    return true
+  }
+
+  function applySnapshotEvent(payload) {
+    if (!payload || typeof payload !== 'object') return false
+    if (Number.isFinite(payload.version)) worldVersion = payload.version
+    if (payload.world && payload.world.regions) worldRegions = payload.world.regions
+    else if (payload.regions) worldRegions = payload.regions
+    if (payload.player) player = payload.player
+    if (Array.isArray(payload.online)) online = payload.online
+    if (Array.isArray(payload.leaderboard)) leaderboard = payload.leaderboard
+    if (Array.isArray(payload.feed)) {
+      feed = []
+      appendFeedItems(payload.feed)
+    }
+    return true
+  }
+
+  async function resync() {
+    await refreshWorld()
+    await refreshCurrentGame()
+    try {
+      const data = await requestJson('/api/feed?limit=1000')
+      if (data && Array.isArray(data.feed)) {
+        feed = []
+        appendFeedItems(data.feed)
+      }
+    } catch (error) {
+      // Feed is optional; keep whatever SSE already delivered.
+    }
+  }
+
+  function beginOptimisticFlag(row, col) {
+    if (!current) return null
+    if (!Number.isInteger(row) || !Number.isInteger(col)) return null
+    const index = row * current.cols + col
+    if (index < 0 || index >= current.revealed.length) return null
+    if (current.revealed[index]) return null
+    const previous = current.flagged[index]
+    current.flagged[index] = previous ? 0 : 1
+    current.flagsUsed = Math.max(
+      0,
+      (Number(current.flagsUsed) || 0) + (previous ? -1 : 1),
+    )
+    return { index, previous }
+  }
+
+  function rollbackOptimisticFlag(token) {
+    if (!token || !current) return
+    if (token.index < 0 || token.index >= current.flagged.length) return
+    current.flagged[token.index] = token.previous
+    current.flagsUsed = Math.max(
+      0,
+      (Number(current.flagsUsed) || 0) + (token.previous ? 1 : -1),
+    )
+  }
+
+  async function resetAll() {
+    const data = await postJson('/api/admin/reset-all', {})
+    await resync()
+    return data
   }
 
   return {
@@ -597,6 +844,28 @@ export function createStore({ world, clientId = '' }) {
       return sendAction('flag', row, col)
     },
     resetGame,
+    resetAll,
+    beginOptimisticFlag,
+    rollbackOptimisticFlag,
+    applyDelta,
+    applyPresence,
+    applySnapshotEvent,
+    resync,
+    getWorldVersion() {
+      return worldVersion
+    },
+    getFeed() {
+      return feed
+    },
+    getOnline() {
+      return online
+    },
+    getCachedLeaderboard() {
+      return leaderboard
+    },
+    getLastDeltaAt() {
+      return lastDeltaAt
+    },
     getWorldRegions() {
       return worldRegions
     },
